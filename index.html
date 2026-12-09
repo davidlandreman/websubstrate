@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WebSubstrate — Layered PBR Weather, Snow Deformation & Road Wear Demo</title>
+    <style>
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      html, body { width: 100%; height: 100%; overflow: hidden; background: #0e131b; font-family: -apple-system, BlinkMacSystemFont, 'Inter', sans-serif; color: #e8eef5; }
+      #app-canvas { width: 100%; height: 100%; display: block; }
+      #hud {
+        position: fixed; top: 16px; left: 16px; width: 320px;
+        background: rgba(14, 19, 27, 0.86); backdrop-filter: blur(12px);
+        border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 14px;
+        padding: 16px; box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+        z-index: 10; font-size: 13px;
+      }
+      .title { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; display: flex; justify-content: space-between; align-items: center; }
+      .badge { font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: rgba(74, 184, 255, 0.18); color: #7ed0ff; text-transform: uppercase; letter-spacing: 0.05em; }
+      .subtitle { font-size: 11.5px; color: #9ab0c7; margin: 4px 0 12px; line-height: 1.35; }
+      .presets { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 12px; }
+      .preset-btn {
+        background: rgba(255, 255, 255, 0.07); border: 1px solid rgba(255, 255, 255, 0.12);
+        color: #dfe8f2; padding: 7px 8px; border-radius: 8px; font-size: 11.5px; font-weight: 600;
+        cursor: pointer; transition: all 0.15s ease; text-align: left;
+      }
+      .preset-btn:hover { background: rgba(255, 255, 255, 0.14); }
+      .preset-btn.active { background: #2d8cff; border-color: #6ab2ff; color: #fff; }
+      .row { margin-bottom: 9px; }
+      .row label { display: flex; justify-content: space-between; font-size: 11.5px; color: #b8c7d9; margin-bottom: 3px; }
+      .row input[type="range"] { width: 100%; accent-color: #4aa8ff; }
+      .viz-row { display: flex; gap: 6px; align-items: center; margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.1); }
+      select { flex: 1; background: rgba(255,255,255,0.08); color: #e8eef5; border: 1px solid rgba(255,255,255,0.15); border-radius: 7px; padding: 5px 8px; font-size: 12px; }
+      .toggle-btn { background: rgba(66, 200, 128, 0.22); border: 1px solid rgba(66, 200, 128, 0.5); color: #8ff5bc; border-radius: 7px; padding: 5px 9px; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+      .toggle-btn.off { background: rgba(255, 92, 92, 0.18); border-color: rgba(255, 92, 92, 0.45); color: #ffa6a6; }
+      .footer { margin-top: 10px; font-size: 11px; color: #7e94ab; display: flex; justify-content: space-between; }
+    </style>
+  </head>
+  <body>
+    <canvas id="app-canvas"></canvas>
+    <div id="hud">
+      <div class="title">WebSubstrate <span class="badge" id="backend-badge">WebGPU</span></div>
+      <div class="subtitle">Composable PBR Slabs · 3D Snow Deformation & Plowed Berms · Rain Puddles · Road Wear</div>
+      <div class="presets">
+        <button class="preset-btn active" data-preset="blizzard">Deep Snow + Berms</button>
+        <button class="preset-btn" data-preset="rain">Rainstorm Puddles</button>
+        <button class="preset-btn" data-preset="worn">Dry Worn Street</button>
+        <button class="preset-btn" data-preset="slush">Thaw &amp; Wet Slush</button>
+      </div>
+      <div class="row">
+        <label><span>Snow Accumulation</span><span id="val-snow">85%</span></label>
+        <input id="sl-snow" type="range" min="0" max="1" step="0.01" value="0.85" />
+      </div>
+      <div class="row">
+        <label><span>3D Snow Deformation Depth</span><span id="val-depth">24 cm</span></label>
+        <input id="sl-depth" type="range" min="0" max="0.45" step="0.01" value="0.24" />
+      </div>
+      <div class="row">
+        <label><span>Street Plow Level</span><span id="val-plow">100%</span></label>
+        <input id="sl-plow" type="range" min="0" max="1" step="0.01" value="1.0" />
+      </div>
+      <div class="row">
+        <label><span>Surface Wetness</span><span id="val-wet">25%</span></label>
+        <input id="sl-wet" type="range" min="0" max="1" step="0.01" value="0.25" />
+      </div>
+      <div class="row">
+        <label><span>Standing Puddles</span><span id="val-puddle">30%</span></label>
+        <input id="sl-puddle" type="range" min="0" max="1" step="0.01" value="0.30" />
+      </div>
+      <div class="row">
+        <label><span>Raindrop Ripples</span><span id="val-rain">0%</span></label>
+        <input id="sl-rain" type="range" min="0" max="1" step="0.01" value="0" />
+      </div>
+      <div class="row">
+        <label><span>Road Wear &amp; Cracks</span><span id="val-wear">78%</span></label>
+        <input id="sl-wear" type="range" min="0" max="1" step="0.01" value="0.78" />
+      </div>
+      <div class="viz-row">
+        <select id="sel-viz">
+          <option value="final">Final Shaded</option>
+          <option value="snow_mask">Viz: Snow &amp; Berms</option>
+          <option value="snow_displacement">Viz: 3D Displacement</option>
+          <option value="wetness_puddles">Viz: Wetness &amp; Puddles</option>
+          <option value="road_wear">Viz: Road Wear</option>
+        </select>
+        <button id="btn-toggle" class="toggle-btn">ON</button>
+      </div>
+      <div class="footer">
+        <span>Drag to orbit · Scroll to zoom</span>
+        <span id="fps-label">-- FPS</span>
+      </div>
+    </div>
+    <script type="module" src="/src/demo/main.ts"></script>
+  </body>
+</html>
