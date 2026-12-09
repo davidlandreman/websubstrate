@@ -1,6 +1,6 @@
 # WebSubstrate
 
-UE5 Substrate-inspired composable PBR material layering, world-space surface fields, **3D snow accumulation & drift deformation**, **rain wetness & animated puddles**, and **procedural road variability/wear** for Three.js WebGPU. Designed as a partner library to [`webnite`](https://github.com/davidlandreman/webnite) and [`weblumen`](https://github.com/davidlandreman/weblumen).
+UE5 Substrate-inspired composable PBR material layering, world-space surface fields, **3D snow accumulation & drift deformation**, **rain wetness & animated puddles**, and **procedural road variability/wear** for Three.js WebGPU. Designed as a partner library to [`webnite`](https://github.com/davidlandreman/webnite), [`weblumen`](https://github.com/davidlandreman/weblumen), and [`web-architect`](https://github.com/davidlandreman/web-architect).
 
 ---
 
@@ -29,3 +29,16 @@ UE5 Substrate-inspired composable PBR material layering, world-space surface fie
 - `npm test` — Run Vitest unit tests
 - `npm run build:lib` — Build ES module bundle + `.d.ts` declarations to `dist/lib/`
 - `npm run build` — Type-check and build the demo app
+
+---
+
+## WebGPU Ecosystem
+
+Part of a suite of modular Three.js WebGPU (`three/webgpu` + `three/tsl`) libraries designed to compose together for high-fidelity browser worlds and city simulators:
+
+| Library | Role |
+| :--- | :--- |
+| **[`webnite`](https://github.com/davidlandreman/webnite)** | Nanite-style virtualized micro-polygon Cluster-DAG geometry, GPU frustum/backface culling & exact runtime triangle-budget solver |
+| **[`weblumen`](https://github.com/davidlandreman/weblumen)** | Lumen-style real-time 3D Radiance Cascades Global Illumination, hybrid reflections & tiled many-light direct lighting |
+| **[`websubstrate`](https://github.com/davidlandreman/websubstrate)** *(this repo)* | Substrate-style composable PBR material layering, 3D snow accumulation & drift deformation, rain puddles & procedural road wear |
+| **[`web-architect`](https://github.com/davidlandreman/web-architect)** | Deterministic procedural micro-polygon architecture compiler, 194-piece architectural catalog & stitched city street corridors |
