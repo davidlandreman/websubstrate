@@ -2,6 +2,20 @@
 
 UE5 Substrate-inspired composable PBR material layering, world-space surface fields, **3D snow accumulation & drift deformation**, **rain wetness & animated puddles**, and **procedural road variability/wear** for Three.js WebGPU. Designed as a partner library to [`webnite`](https://github.com/davidlandreman/webnite) and [`weblumen`](https://github.com/davidlandreman/weblumen).
 
+---
+
+## WebGPU Demo Showcase
+
+![WebSubstrate — Deep 3D Snow Deformation & Plowed Street Berms](docs/images/01-deep-snow-berms.png)
+***Deep Snow + Berms** (60 FPS in Chrome WebGPU): 3D vertex-displaced snow accumulation, plowed curb snow berms, sheltered snow-free awning shadows, and worn asphalt road lanes.*
+
+| Rainstorm Wetness & Standing Puddles | Dry Worn Street & Asphalt Patches | Thaw & Wet Slush Transition |
+| :---: | :---: | :---: |
+| ![Rainstorm Puddles](docs/images/02-rainstorm-puddles.png) | ![Dry Worn Street](docs/images/03-dry-worn-street.png) | ![Thaw and Wet Slush](docs/images/04-thaw-wet-slush.png) |
+| *Porosity-based darkening, reflective puddles & raindrop ripples* | *Aggregate repair patches, wheel tracks & tar-sealed cracks* | *Real-time zero-recompile weather blending from snow to slush* |
+
+---
+
 ## Features
 - **Composable BSDF Slabs & Operators:** `verticalLayer`, `horizontalBlend`, and `heightLerp` in TSL.
 - **3D Snow Accumulation & Deformation:** Vertex-stage snow drift puffing + plowed road snow berms combined with analytical drift-gradient normals and crystalline sunlit sparkle.
