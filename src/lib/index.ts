@@ -1,12 +1,40 @@
 export {
+  DEFAULT_SUBSTRATE_LOD,
   SubstrateSystem,
   resolveSubstrateProfile,
+  type SubstrateLodConfig,
   type SubstrateMaterialProfile,
+  type SubstrateSnowTextures,
   type SubstrateSurfacePreset,
   type SubstrateSystemOptions,
   type SubstrateVizMode,
   type SubstrateWeatherState,
 } from './SubstrateSystem';
+
+export {
+  WorldDecalSystem,
+  makeGridAtlasRect,
+  type DecalAtlasRect,
+  type DecalRibbonOptions,
+  type DecalSurfaceMask,
+  type ProjectedDecalDesc,
+  type SubstrateDecalAtlas,
+  type WorldDecalResources,
+  type WorldDecalSystemOptions,
+} from './fields/WorldDecalSystem';
+
+export {
+  evaluateProjectedDecals,
+  type DecalEvalParams,
+  type DecalEvaluation,
+} from './modifiers/decals';
+
+export {
+  WorldSnowEnvelope,
+  type SnowEnvelopeCaptureOptions,
+  type WorldSnowEnvelopeOptions,
+  type WorldSnowEnvelopeResources,
+} from './fields/WorldSnowEnvelope';
 
 export {
   SURFACE_FIELD_CHANNELS,
@@ -37,6 +65,15 @@ export {
 } from './core/noise';
 
 export {
+  buildStochasticTiling,
+  sampleStochastic,
+  sampleStochasticNormal,
+  sampleStochasticNormalTS,
+  type StochasticLodOptions,
+  type StochasticTilingNodes,
+} from './core/stochastic';
+
+export {
   evaluateRoadWear,
   type RoadWearEvaluation,
   type RoadWearParams,
@@ -58,6 +95,7 @@ export {
 
 export {
   SNOW_EDGE_WEIGHT_ATTR,
+  SNOW_MOUND_GRAD_ATTR,
   applySnowEdgeTaper,
   type SnowEdgeTaperOptions,
 } from './geometry/snowMound';

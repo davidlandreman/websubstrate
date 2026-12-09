@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 
 export const SNOW_EDGE_WEIGHT_ATTR = 'aSnowEdgeWeight';
+export const SNOW_MOUND_GRAD_ATTR = 'aSnowMoundGrad';
 
 export interface SnowEdgeTaperOptions {
   /** Minimum upward triangle face normal Y to qualify as snow-bearing (default 0.55). */
@@ -48,29 +49,44 @@ function makeEdgeKey(a: number, b: number): string {
   return a < b ? `${a}_${b}` : `${b}_${a}`;
 }
 
-function distSqPointToSegment3D(
+interface ClosestSegResult {
+  distSq: number;
+  dx: number;
+  dy: number;
+  dz: number;
+}
+
+function closestPointOnSegment3D(
   px: number,
   py: number,
   pz: number,
   s: BoundarySeg,
-): number {
-  const dx = s.bx - s.ax;
-  const dy = s.by - s.ay;
-  const dz = s.bz - s.az;
-  const lenSq = dx * dx + dy * dy + dz * dz;
+  out: ClosestSegResult,
+): void {
+  const sdx = s.bx - s.ax;
+  const sdy = s.by - s.ay;
+  const sdz = s.bz - s.az;
+  const lenSq = sdx * sdx + sdy * sdy + sdz * sdz;
   if (lenSq < 1e-10) {
     const ex = px - s.ax;
     const ey = py - s.ay;
     const ez = pz - s.az;
-    return ex * ex + ey * ey + ez * ez;
+    out.distSq = ex * ex + ey * ey + ez * ez;
+    out.dx = ex;
+    out.dy = ey;
+    out.dz = ez;
+    return;
   }
-  let t = ((px - s.ax) * dx + (py - s.ay) * dy + (pz - s.az) * dz) / lenSq;
+  let t = ((px - s.ax) * sdx + (py - s.ay) * sdy + (pz - s.az) * sdz) / lenSq;
   if (t < 0) t = 0;
   else if (t > 1) t = 1;
-  const cx = s.ax + dx * t - px;
-  const cy = s.ay + dy * t - py;
-  const cz = s.az + dz * t - pz;
-  return cx * cx + cy * cy + cz * cz;
+  const ex = px - (s.ax + sdx * t);
+  const ey = py - (s.ay + sdy * t);
+  const ez = pz - (s.az + sdz * t);
+  out.distSq = ex * ex + ey * ey + ez * ez;
+  out.dx = ex;
+  out.dy = ey;
+  out.dz = ez;
 }
 
 /**
@@ -98,6 +114,10 @@ export function applySnowEdgeTaper<T extends THREE.BufferGeometry>(
       geometry.setAttribute(
         SNOW_EDGE_WEIGHT_ATTR,
         new THREE.BufferAttribute(new Float32Array(posAttr.count), 1),
+      );
+      geometry.setAttribute(
+        SNOW_MOUND_GRAD_ATTR,
+        new THREE.BufferAttribute(new Float32Array(posAttr.count * 3), 3),
       );
     }
     return geometry;
@@ -516,6 +536,7 @@ export function applySnowEdgeTaper<T extends THREE.BufferGeometry>(
   const { pinnedCanons, boundarySegs } = analyzeEdges();
   const finalVertCount = posArr.length / 3;
   const weights = new Float32Array(finalVertCount);
+  const grads = new Float32Array(finalVertCount * 3);
 
   // Build fast 2D XZ spatial grid of boundary segments for O(1) nearest-edge queries
   const cellSize = Math.max(taperDist * 1.25, 1.0);
@@ -543,6 +564,7 @@ export function applySnowEdgeTaper<T extends THREE.BufferGeometry>(
   }
 
   const taperSq = taperDist * taperDist;
+  const tmpClosest: ClosestSegResult = { distSq: 0, dx: 0, dy: 0, dz: 0 };
 
   for (let i = 0; i < finalVertCount; i++) {
     if (normAttr && normArr[i * 3 + 1] < minNormalY * 0.85) {
@@ -572,12 +594,69 @@ export function applySnowEdgeTaper<T extends THREE.BufferGeometry>(
 
     let minDistSq = taperSq;
     for (let s = 0; s < bucket.length; s++) {
-      const d2 = distSqPointToSegment3D(px, py, pz, bucket[s]);
-      if (d2 < minDistSq) minDistSq = d2;
+      closestPointOnSegment3D(px, py, pz, bucket[s], tmpClosest);
+      if (tmpClosest.distSq < minDistSq) {
+        minDistSq = tmpClosest.distSq;
+      }
     }
-    const t = Math.min(1, Math.sqrt(minDistSq) / taperDist);
+    const dist = Math.sqrt(minDistSq);
+    const t = Math.min(1, dist / taperDist);
     // Smooth cubic ease-out dome profile (0 at edge -> pillowy mound shoulder -> 1 in interior)
     weights[i] = t * t * (3 - 2 * t);
+  }
+
+  // Compute smooth, crease-free per-vertex mound gradient by area-weighting each upward
+  // triangle's exact in-plane scalar gradient of `weights` (avoids 45° corner discontinuities!).
+  const vertArea = new Float32Array(finalVertCount);
+  for (const grp of triGroups) {
+    const ind = grp.indices;
+    for (let i = 0; i + 2 < ind.length; i += 3) {
+      const a = ind[i];
+      const b = ind[i + 1];
+      const c = ind[i + 2];
+      const ax = posArr[a * 3], ay = posArr[a * 3 + 1], az = posArr[a * 3 + 2];
+      const bx = posArr[b * 3], by = posArr[b * 3 + 1], bz = posArr[b * 3 + 2];
+      const cx = posArr[c * 3], cy = posArr[c * 3 + 1], cz = posArr[c * 3 + 2];
+      const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+      const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+      const nx = e1y * e2z - e1z * e2y;
+      const ny = e1z * e2x - e1x * e2z;
+      const nz = e1x * e2y - e1y * e2x;
+      const doubleArea = Math.hypot(nx, ny, nz);
+      if (doubleArea < 1e-8 || ny / doubleArea < minNormalY) continue;
+      const invDA = 1 / doubleArea;
+      const fnx = nx * invDA, fny = ny * invDA, fnz = nz * invDA;
+      const area = doubleArea * 0.5;
+
+      const dwB = weights[b] - weights[a];
+      const dwC = weights[c] - weights[a];
+      // Area-weighted in-plane gradient: 0.5 * (dwB * (e2 x nHat) + dwC * (nHat x e1))
+      const c2x = e2y * fnz - e2z * fny;
+      const c2y = e2z * fnx - e2x * fnz;
+      const c2z = e2x * fny - e2y * fnx;
+      const c1x = fny * e1z - fnz * e1y;
+      const c1y = fnz * e1x - fnx * e1z;
+      const c1z = fnx * e1y - fny * e1x;
+      const gx = 0.5 * (dwB * c2x + dwC * c1x);
+      const gy = 0.5 * (dwB * c2y + dwC * c1y);
+      const gz = 0.5 * (dwB * c2z + dwC * c1z);
+
+      for (const vi of [a, b, c]) {
+        grads[vi * 3 + 0] += gx;
+        grads[vi * 3 + 1] += gy;
+        grads[vi * 3 + 2] += gz;
+        vertArea[vi] += area;
+      }
+    }
+  }
+  for (let i = 0; i < finalVertCount; i++) {
+    const a = vertArea[i];
+    if (a > 1e-8) {
+      const invA = 1 / a;
+      grads[i * 3 + 0] *= invA;
+      grads[i * 3 + 1] *= invA;
+      grads[i * 3 + 2] *= invA;
+    }
   }
 
   // Write updated geometry buffers if interior subdivision ran
@@ -611,5 +690,6 @@ export function applySnowEdgeTaper<T extends THREE.BufferGeometry>(
   }
 
   geometry.setAttribute(SNOW_EDGE_WEIGHT_ATTR, new THREE.BufferAttribute(weights, 1));
+  geometry.setAttribute(SNOW_MOUND_GRAD_ATTR, new THREE.BufferAttribute(grads, 3));
   return geometry;
 }

@@ -168,7 +168,7 @@ export class WorldSurfaceField {
     halfWidthMeters: number,
     channel: SurfaceFieldChannel,
     intensity = 1.0,
-    edgeSoftness = 0.32,
+    edgeSoftness = 0.48,
   ): void {
     if (points.length < 2 || halfWidthMeters <= 0 || intensity <= 0) return;
     const invSpan = this.resolution / this.spanMeters;
@@ -224,12 +224,14 @@ export class WorldSurfaceField {
 
   /**
    * Stamp a filled 2D polygon into a channel (useful for plowed plazas/parking lots
-   * or sheltered canopies/overhangs).
+   * or sheltered canopies/overhangs), with smooth edge feathering in meters so snowbanks
+   * and wetness transitions taper organically instead of forming jagged stair-steps.
    */
   stampPolygon(
     poly: readonly Point2D[],
     channel: SurfaceFieldChannel,
     intensity = 1.0,
+    featherMeters = 0.65,
   ): void {
     if (poly.length < 3 || intensity <= 0) return;
     let minWx = Infinity;
@@ -243,14 +245,16 @@ export class WorldSurfaceField {
       if (p.z > maxWz) maxWz = p.z;
     }
 
+    const feather = Math.max(0, featherMeters);
     const invSpan = this.resolution / this.spanMeters;
     const cellMeters = this.spanMeters / this.resolution;
-    const px0 = Math.max(0, Math.floor((minWx - this.minX) * invSpan));
-    const px1 = Math.min(this.resolution - 1, Math.ceil((maxWx - this.minX) * invSpan));
-    const pz0 = Math.max(0, Math.floor((minWz - this.minZ) * invSpan));
-    const pz1 = Math.min(this.resolution - 1, Math.ceil((maxWz - this.minZ) * invSpan));
+    const pad = feather * 0.5 + cellMeters;
+    const px0 = Math.max(0, Math.floor((minWx - pad - this.minX) * invSpan));
+    const px1 = Math.min(this.resolution - 1, Math.ceil((maxWx + pad - this.minX) * invSpan));
+    const pz0 = Math.max(0, Math.floor((minWz - pad - this.minZ) * invSpan));
+    const pz1 = Math.min(this.resolution - 1, Math.ceil((maxWz + pad - this.minZ) * invSpan));
 
-    const val = Math.min(255, Math.round(Math.min(1, intensity) * 255));
+    const maxIntensity = Math.min(1, intensity);
     const d = this.data;
     const n = poly.length;
 
@@ -259,6 +263,7 @@ export class WorldSurfaceField {
       for (let px = px0; px <= px1; px++) {
         const wx = this.minX + (px + 0.5) * cellMeters;
         let inside = false;
+        let minEdgeDistSq = Infinity;
         for (let i = 0, j = n - 1; i < n; j = i++) {
           const pi = poly[i];
           const pj = poly[j];
@@ -268,8 +273,35 @@ export class WorldSurfaceField {
           ) {
             inside = !inside;
           }
+          if (feather > 1e-4) {
+            const edx = pi.x - pj.x;
+            const edz = pi.z - pj.z;
+            const lenSq = edx * edx + edz * edz;
+            const proj =
+              lenSq > 1e-10
+                ? Math.max(0, Math.min(1, ((wx - pj.x) * edx + (wz - pj.z) * edz) / lenSq))
+                : 0;
+            const cx = pj.x + edx * proj;
+            const cz = pj.z + edz * proj;
+            const d2 = (wx - cx) * (wx - cx) + (wz - cz) * (wz - cz);
+            if (d2 < minEdgeDistSq) minEdgeDistSq = d2;
+          }
         }
-        if (!inside) continue;
+
+        let mask: number;
+        if (feather <= 1e-4) {
+          if (!inside) continue;
+          mask = 1.0;
+        } else {
+          const signedDist = (inside ? 1 : -1) * Math.sqrt(minEdgeDistSq);
+          // Smoothly ramp across [-0.35 * feather, +0.65 * feather] around the polygon boundary
+          const t = (signedDist + feather * 0.35) / feather;
+          if (t <= 0) continue;
+          const clamped = t >= 1 ? 1 : t;
+          mask = clamped * clamped * (3 - 2 * clamped);
+        }
+
+        const val = Math.min(255, Math.round(mask * maxIntensity * 255));
         const off = (py * this.resolution + px) * 4 + channel;
         if (val > d[off]) {
           d[off] = val;
@@ -302,14 +334,14 @@ export class WorldSurfaceField {
     };
   }
 
-  /** TSL helper: sample this WorldSurfaceField at a world XZ coordinate (`vec2`). */
+  /** TSL helper: sample this WorldSurfaceField at a world XZ coordinate (`vec2`) via explicit mip 0 (legal inside any `If`). */
   sampleNode(worldXZ: any): any {
     const uvCoord = clamp(
       worldXZ.sub(this.resources.uBounds.xy).mul(this.resources.uBounds.zw),
       vec2(0.002),
       vec2(0.998),
     );
-    return this.resources.texNode.sample(uvCoord).mul(this.resources.uHasField);
+    return this.resources.texNode.sample(uvCoord).level(0).mul(this.resources.uHasField);
   }
 
   dispose(): void {

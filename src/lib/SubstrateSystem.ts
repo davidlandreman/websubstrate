@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { MeshPhysicalNodeMaterial, MeshStandardNodeMaterial } from 'three/webgpu';
 import {
   Fn,
+  If,
   attribute,
   clamp,
   float,
@@ -18,31 +19,59 @@ import {
   normalize,
   positionLocal,
   positionWorld,
-  select,
+  struct,
+  texture,
   uniform,
+  varying,
+  vec2,
   vec3,
   vec4,
 } from 'three/tsl';
 import type { SubstrateSlab } from './core/operators';
 import {
+  WorldDecalSystem,
+  type WorldDecalSystemOptions,
+} from './fields/WorldDecalSystem';
+import {
+  WorldSnowEnvelope,
+  type SnowEnvelopeCaptureOptions,
+} from './fields/WorldSnowEnvelope';
+import {
   WorldSurfaceField,
   type WorldSurfaceFieldOptions,
 } from './fields/WorldSurfaceField';
-import { evaluateRoadWear } from './modifiers/roadWear';
-import { SNOW_EDGE_WEIGHT_ATTR } from './geometry/snowMound';
+import { evaluateDecalNormalView, evaluateProjectedDecals } from './modifiers/decals';
+import {
+  evaluatePostDecalRoadGrime,
+  evaluateRoadWear,
+  evaluateRoadWearNormalView,
+} from './modifiers/roadWear';
+import { SNOW_EDGE_WEIGHT_ATTR, SNOW_MOUND_GRAD_ATTR } from './geometry/snowMound';
 import {
   evaluateSnowAccumulation,
   evaluateSnowDisplacementY,
+  evaluateSnowNormalView,
   type SnowParams,
+  type SnowTextureBindings,
 } from './modifiers/snow';
-import { evaluateWetnessAndPuddles } from './modifiers/wetness';
+import { evaluateWetnessAndPuddles, evaluateWetnessNormalView } from './modifiers/wetness';
+
+const SubstrateFragOutStruct = struct(
+  {
+    color: 'vec3',
+    rm: 'vec2',
+    emissive: 'vec3',
+  },
+  'SubstrateFragOut',
+);
 
 export type SubstrateVizMode =
   | 'final'
   | 'snow_mask'
   | 'snow_displacement'
   | 'wetness_puddles'
-  | 'road_wear';
+  | 'road_wear'
+  | 'decals';
 
 const VIZ_MODE_INDEX: Readonly<Record<SubstrateVizMode, number>> = {
   final: 0,
@@ -50,6 +79,7 @@ const VIZ_MODE_INDEX: Readonly<Record<SubstrateVizMode, number>> = {
   snow_displacement: 2,
   wetness_puddles: 3,
   road_wear: 4,
+  decals: 5,
 };
 
 export type SubstrateSurfacePreset =
@@ -81,14 +111,30 @@ export interface SubstrateMaterialProfile {
   readonly snowDisplacementScale?: number;
   /** Respect `WorldSurfaceField.R` plowed road lane clearance & generate plowed snow berms. */
   readonly respectPlowedLanes?: boolean;
+  /** Respect `WorldSurfaceField.A` overhead shelter mask (defaults to `false` for `roof` so roofs & awnings aren't shadowed by the shelter zone beneath them). */
+  readonly respectShelter?: boolean;
   /**
    * Multiply 3D vertex snow displacement by the per-vertex `aSnowEdgeWeight` attribute generated
    * by `applySnowEdgeTaper(geometry)` so snow tapers smoothly to 0 at every roof/curb/box edge
    * and forms watertight 3D mounds with zero floating seams!
    */
   readonly useEdgeTaper?: boolean;
+  /**
+   * Participate in world-space diffused ground snow envelope smoothing (populated via
+   * `substrate.captureSurfaceHeights(...)`) so rigid curbs, sidewalks, gutters & steps
+   * progressively average out into continuous rolling snowdrifts as snow deepens.
+   * Defaults to `true` for ground/road/sidewalk presets and `false` for roofs/walls/props/vehicles.
+   */
+  readonly useSnowEnvelope?: boolean;
   /** Optional TSL node providing normalized surface micro-height [0, 1] (defaults to 0.5). */
   readonly heightNode?: any;
+  /**
+   * Strength [0..1] of `heightNode` micro-relief in Height-Lerp snow breakthrough.
+   * High (~0.85-0.95) for roofs/pavers/grass; moderate (~0.55) for roads so macro breakup dominates.
+   */
+  readonly snowHeightInfluence?: number;
+  /** Whether this material receives world-space projected PBR decals (defaults to `true` on ground/walls, `false` on cars/props). */
+  readonly receiveDecals?: boolean;
 }
 
 export interface SubstrateWeatherState {
@@ -108,9 +154,67 @@ export interface SubstrateWeatherState {
   readonly roadWear: number;
 }
 
+/** Optional high-resolution (e.g. 4K) seamless PBR texture set for the snow substrate layer. */
+export interface SubstrateSnowTextures {
+  /** sRGB powdery snow diffuse/albedo map. */
+  readonly albedo?: THREE.Texture | null;
+  /** Linear tangent-space OpenGL normal map for snow crust & micro-drifts. */
+  readonly normal?: THREE.Texture | null;
+  /** Linear grayscale roughness map (G channel). Ignored if `roughnessHeight` is provided. */
+  readonly roughness?: THREE.Texture | null;
+  /** Linear grayscale height/displacement map [0, 1] (R channel). Ignored if `roughnessHeight` is provided. */
+  readonly height?: THREE.Texture | null;
+  /**
+   * Optional channel-packed linear texture (`R = height`, `G = roughness`) that halves VRAM and
+   * saves 3 stochastic texture fetches per fragment compared to separate roughness + height maps!
+   */
+  readonly roughnessHeight?: THREE.Texture | null;
+  /** World-space tile size in meters (default 3.6 m). */
+  readonly tileMeters?: number;
+  /** Strength multiplier for the snow micro-normal map (default 1.25). */
+  readonly normalScale?: number;
+}
+
+/**
+ * Distance-based GPU LOD configuration for `SubstrateSystem`.
+ * All thresholds are backed by persistent GPU uniforms so quality presets or camera zoom tuning
+ * update live with ZERO WebGPU shader recompiles!
+ */
+export interface SubstrateLodConfig {
+  /** Distance (m) where 3-tap hexagonal stochastic tiling collapses smoothly to 1-tap (`0` = always 3-tap; default `55`). */
+  readonly stochasticSingleTapMeters: number;
+  /** Distance (m) where decal POM & directional micro-self-shadowing fade & skip (default `38`). */
+  readonly decalReliefMaxMeters: number;
+  /** Distance (m) where Pass-2 decal & road-rut normal perturbation fades & skips (default `65`). */
+  readonly decalNormalMaxMeters: number;
+  /** Global maximum draw distance (m) for projected decals (`0` = infinite; default `160`). */
+  readonly decalCullMaxMeters: number;
+  /** Distance (m) where animated raindrop ripples fade & skip evaluation (default `52`). */
+  readonly rippleMaxMeters: number;
+  /** Distance (m) where 4K snow micro-normal texture sampling fades & skips (default `65`). */
+  readonly snowMicroNormalMaxMeters: number;
+}
+
+export const DEFAULT_SUBSTRATE_LOD: Readonly<SubstrateLodConfig> = {
+  stochasticSingleTapMeters: 55,
+  decalReliefMaxMeters: 38,
+  decalNormalMaxMeters: 65,
+  decalCullMaxMeters: 160,
+  rippleMaxMeters: 52,
+  snowMicroNormalMaxMeters: 65,
+};
+
 export interface SubstrateSystemOptions {
   /** Optional bounds/resolution for the built-in WorldSurfaceField (plowed lanes, tire tracks, puddle basins, shelter). */
   readonly field?: WorldSurfaceFieldOptions;
+  /** Optional texture resolution for the built-in WorldSnowEnvelope height diffuser (default 256). */
+  readonly envelopeResolution?: number;
+  /** Optional configuration & initial atlas for the built-in projected PBR decal layer. */
+  readonly decals?: WorldDecalSystemOptions;
+  /** Optional high-resolution snow PBR texture set (albedo, normal, roughness, height). */
+  readonly snowTextures?: SubstrateSnowTextures;
+  /** Optional distance-LOD thresholds for stochastic tiling, decals, ripples, and snow micro-normals. */
+  readonly lod?: Partial<SubstrateLodConfig>;
   /** Initial weather & road wear state. */
   readonly initialState?: Partial<SubstrateWeatherState>;
   /** Initial enabled state (default true; set false for stylized/Cartoon modes). */
@@ -126,7 +230,11 @@ interface ResolvedMaterialProfile {
   readonly allowSnowDisplacement: boolean;
   readonly snowDisplacementScale: number;
   readonly respectPlowedLanes: boolean;
+  readonly respectShelter: boolean;
   readonly useEdgeTaper: boolean;
+  readonly useSnowEnvelope: boolean;
+  readonly snowHeightInfluence: number;
+  readonly receiveDecals: boolean;
   readonly heightNode?: any;
 }
 
@@ -138,9 +246,13 @@ const PRESET_DEFAULTS: Readonly<Record<SubstrateSurfacePreset, ResolvedMaterialP
     snowWeight: 1.0,
     snowSlopeThreshold: 0.55,
     allowSnowDisplacement: true,
-    snowDisplacementScale: 0.85,
+    snowDisplacementScale: 0.9,
     respectPlowedLanes: true,
+    respectShelter: true,
     useEdgeTaper: false,
+    useSnowEnvelope: true,
+    snowHeightInfluence: 0.56,
+    receiveDecals: true,
   },
   concrete_sidewalk: {
     porosity: 0.78,
@@ -151,7 +263,11 @@ const PRESET_DEFAULTS: Readonly<Record<SubstrateSurfacePreset, ResolvedMaterialP
     allowSnowDisplacement: true,
     snowDisplacementScale: 0.9,
     respectPlowedLanes: true,
+    respectShelter: true,
     useEdgeTaper: false,
+    useSnowEnvelope: true,
+    snowHeightInfluence: 0.86,
+    receiveDecals: true,
   },
   roof: {
     porosity: 0.65,
@@ -162,7 +278,11 @@ const PRESET_DEFAULTS: Readonly<Record<SubstrateSurfacePreset, ResolvedMaterialP
     allowSnowDisplacement: true,
     snowDisplacementScale: 1.15,
     respectPlowedLanes: false,
+    respectShelter: false,
     useEdgeTaper: false,
+    useSnowEnvelope: false,
+    snowHeightInfluence: 0.94,
+    receiveDecals: false,
   },
   building_wall: {
     porosity: 0.72,
@@ -173,7 +293,11 @@ const PRESET_DEFAULTS: Readonly<Record<SubstrateSurfacePreset, ResolvedMaterialP
     allowSnowDisplacement: false,
     snowDisplacementScale: 0.0,
     respectPlowedLanes: false,
+    respectShelter: true,
     useEdgeTaper: false,
+    useSnowEnvelope: false,
+    snowHeightInfluence: 0.85,
+    receiveDecals: true,
   },
   terrain_turf: {
     porosity: 0.6,
@@ -182,9 +306,13 @@ const PRESET_DEFAULTS: Readonly<Record<SubstrateSurfacePreset, ResolvedMaterialP
     snowWeight: 1.0,
     snowSlopeThreshold: 0.42,
     allowSnowDisplacement: true,
-    snowDisplacementScale: 1.25,
+    snowDisplacementScale: 0.9,
     respectPlowedLanes: true,
+    respectShelter: true,
     useEdgeTaper: false,
+    useSnowEnvelope: true,
+    snowHeightInfluence: 0.82,
+    receiveDecals: true,
   },
   metal_prop: {
     porosity: 0.12,
@@ -195,7 +323,11 @@ const PRESET_DEFAULTS: Readonly<Record<SubstrateSurfacePreset, ResolvedMaterialP
     allowSnowDisplacement: true,
     snowDisplacementScale: 0.52,
     respectPlowedLanes: false,
+    respectShelter: true,
     useEdgeTaper: false,
+    useSnowEnvelope: false,
+    snowHeightInfluence: 0.78,
+    receiveDecals: false,
   },
   vehicle_body: {
     porosity: 0.05,
@@ -206,7 +338,11 @@ const PRESET_DEFAULTS: Readonly<Record<SubstrateSurfacePreset, ResolvedMaterialP
     allowSnowDisplacement: false,
     snowDisplacementScale: 0.0,
     respectPlowedLanes: false,
+    respectShelter: true,
     useEdgeTaper: false,
+    useSnowEnvelope: false,
+    snowHeightInfluence: 0.35,
+    receiveDecals: false,
   },
   custom: {
     porosity: 0.5,
@@ -217,22 +353,42 @@ const PRESET_DEFAULTS: Readonly<Record<SubstrateSurfacePreset, ResolvedMaterialP
     allowSnowDisplacement: true,
     snowDisplacementScale: 0.85,
     respectPlowedLanes: false,
+    respectShelter: true,
     useEdgeTaper: false,
+    useSnowEnvelope: false,
+    snowHeightInfluence: 0.75,
+    receiveDecals: true,
   },
 };
 
 export function resolveSubstrateProfile(profile: SubstrateMaterialProfile = {}): ResolvedMaterialProfile {
   const base = PRESET_DEFAULTS[profile.preset ?? 'custom'];
+  const useEdgeTaper = profile.useEdgeTaper ?? base.useEdgeTaper;
+  // Opting into edge-tapered snow mounding (`useEdgeTaper: true` after `applySnowEdgeTaper(geo)`)
+  // automatically activates 3D snow displacement unless explicitly disabled.
+  const allowSnowDisplacement =
+    profile.allowSnowDisplacement ?? (useEdgeTaper ? true : base.allowSnowDisplacement);
+  const snowDisplacementScale =
+    profile.snowDisplacementScale ??
+    (base.snowDisplacementScale > 0
+      ? base.snowDisplacementScale
+      : allowSnowDisplacement
+        ? 0.65
+        : 0.0);
   return {
     porosity: profile.porosity ?? base.porosity,
     allowPuddles: profile.allowPuddles ?? base.allowPuddles,
     roadWearWeight: profile.roadWearWeight ?? base.roadWearWeight,
     snowWeight: profile.snowWeight ?? base.snowWeight,
     snowSlopeThreshold: profile.snowSlopeThreshold ?? base.snowSlopeThreshold,
-    allowSnowDisplacement: profile.allowSnowDisplacement ?? base.allowSnowDisplacement,
-    snowDisplacementScale: profile.snowDisplacementScale ?? base.snowDisplacementScale,
+    allowSnowDisplacement,
+    snowDisplacementScale,
     respectPlowedLanes: profile.respectPlowedLanes ?? base.respectPlowedLanes,
-    useEdgeTaper: profile.useEdgeTaper ?? base.useEdgeTaper,
+    respectShelter: profile.respectShelter ?? base.respectShelter,
+    useEdgeTaper,
+    useSnowEnvelope: profile.useSnowEnvelope ?? base.useSnowEnvelope,
+    snowHeightInfluence: profile.snowHeightInfluence ?? base.snowHeightInfluence,
+    receiveDecals: profile.receiveDecals ?? base.receiveDecals,
     heightNode: profile.heightNode,
   };
 }
@@ -250,6 +406,8 @@ export function resolveSubstrateProfile(profile: SubstrateMaterialProfile = {}):
  */
 export class SubstrateSystem {
   readonly surfaceField: WorldSurfaceField;
+  readonly snowEnvelope: WorldSnowEnvelope;
+  readonly decals: WorldDecalSystem;
 
   // Persistent GPU uniforms (mutated in-place every frame with ZERO pipeline recompilation!)
   readonly uEnabled = uniform(1.0);
@@ -266,13 +424,56 @@ export class SubstrateSystem {
   readonly uSunIntensity = uniform(1.0);
   readonly uVizMode = uniform(0.0);
 
+  // Persistent GPU distance-LOD uniforms (mutate live via `setLodConfig` with ZERO shader recompiles!)
+  readonly uStochasticLodMeters = uniform(DEFAULT_SUBSTRATE_LOD.stochasticSingleTapMeters);
+  readonly uDecalReliefMax = uniform(DEFAULT_SUBSTRATE_LOD.decalReliefMaxMeters);
+  readonly uDecalNormalMax = uniform(DEFAULT_SUBSTRATE_LOD.decalNormalMaxMeters);
+  readonly uDecalCullMax = uniform(DEFAULT_SUBSTRATE_LOD.decalCullMaxMeters);
+  readonly uRippleMax = uniform(DEFAULT_SUBSTRATE_LOD.rippleMaxMeters);
+  readonly uSnowMicroNormalMax = uniform(DEFAULT_SUBSTRATE_LOD.snowMicroNormalMaxMeters);
+
   private enabled: boolean;
   private vizMode: SubstrateVizMode = 'final';
   private state: SubstrateWeatherState;
+  private lodConfig: SubstrateLodConfig;
   private enhancedMaterialCount = 0;
+  private readonly snowFallbackWhite = makeSnowFallbackTex([248, 250, 255, 255], true);
+  private readonly snowFallbackNormal = makeSnowFallbackTex([128, 128, 255, 255], false);
+  private readonly snowFallbackRough = makeSnowFallbackTex([235, 235, 235, 255], false);
+  private readonly snowFallbackHeight = makeSnowFallbackTex([140, 140, 140, 255], false);
+  private readonly snowTexBindings: SnowTextureBindings;
 
   constructor(opts: SubstrateSystemOptions = {}) {
     this.surfaceField = new WorldSurfaceField(opts.field);
+    this.snowEnvelope = new WorldSnowEnvelope({
+      resolution: opts.envelopeResolution ?? 256,
+      minX: this.surfaceField.minX,
+      minZ: this.surfaceField.minZ,
+      spanMeters: this.surfaceField.spanMeters,
+    });
+    this.decals = new WorldDecalSystem(opts.decals);
+    const makeSlot = (tex: THREE.Texture) => {
+      const node = texture(tex);
+      node.mergeable = false;
+      return node;
+    };
+    const bindSeparateHeight = Boolean(
+      opts.snowTextures?.height && !opts.snowTextures?.roughnessHeight,
+    );
+    this.snowTexBindings = {
+      albedoTex: makeSlot(this.snowFallbackWhite),
+      normalTex: makeSlot(this.snowFallbackNormal),
+      roughTex: makeSlot(this.snowFallbackRough),
+      heightTex: makeSlot(this.snowFallbackHeight),
+      bindSeparateHeight,
+      uHasAlbedo: uniform(0.0),
+      uHasNormal: uniform(0.0),
+      uHasRough: uniform(0.0),
+      uHasHeight: uniform(0.0),
+      uPackedRH: uniform(0.0),
+      uTileScale: uniform(1.0 / 3.6),
+      uNormalScale: uniform(1.25),
+    };
     this.enabled = opts.enabled ?? true;
     this.state = {
       snowAmount: opts.initialState?.snowAmount ?? 0.0,
@@ -283,7 +484,61 @@ export class SubstrateSystem {
       puddleAmount: opts.initialState?.puddleAmount ?? 0.0,
       roadWear: opts.initialState?.roadWear ?? 0.55,
     };
+    this.lodConfig = {
+      stochasticSingleTapMeters: Math.max(
+        0,
+        opts.lod?.stochasticSingleTapMeters ?? DEFAULT_SUBSTRATE_LOD.stochasticSingleTapMeters,
+      ),
+      decalReliefMaxMeters: Math.max(
+        1,
+        opts.lod?.decalReliefMaxMeters ?? DEFAULT_SUBSTRATE_LOD.decalReliefMaxMeters,
+      ),
+      decalNormalMaxMeters: Math.max(
+        0,
+        opts.lod?.decalNormalMaxMeters ?? DEFAULT_SUBSTRATE_LOD.decalNormalMaxMeters,
+      ),
+      decalCullMaxMeters: Math.max(
+        0,
+        opts.lod?.decalCullMaxMeters ?? DEFAULT_SUBSTRATE_LOD.decalCullMaxMeters,
+      ),
+      rippleMaxMeters: Math.max(
+        1,
+        opts.lod?.rippleMaxMeters ?? DEFAULT_SUBSTRATE_LOD.rippleMaxMeters,
+      ),
+      snowMicroNormalMaxMeters: Math.max(
+        1,
+        opts.lod?.snowMicroNormalMaxMeters ?? DEFAULT_SUBSTRATE_LOD.snowMicroNormalMaxMeters,
+      ),
+    };
+    if (opts.snowTextures) {
+      this.setSnowTextures(opts.snowTextures);
+    }
     this.syncUniforms();
+    this.syncLodUniforms();
+  }
+
+  /**
+   * Bind or clear optional high-resolution (e.g. 4K) snow PBR textures (albedo, normal,
+   * roughness, height) dynamically with ZERO WebGPU shader recompilation.
+   */
+  setSnowTextures(textures: SubstrateSnowTextures | null): void {
+    const b = this.snowTexBindings;
+    const packedRH =
+      textures?.roughnessHeight ??
+      (textures?.roughness && textures.roughness === textures.height ? textures.roughness : null);
+    b.albedoTex.value = textures?.albedo ?? this.snowFallbackWhite;
+    b.normalTex.value = textures?.normal ?? this.snowFallbackNormal;
+    b.roughTex.value = packedRH ?? textures?.roughness ?? this.snowFallbackRough;
+    b.heightTex.value = packedRH ? this.snowFallbackHeight : (textures?.height ?? this.snowFallbackHeight);
+    b.uHasAlbedo.value = textures?.albedo ? 1.0 : 0.0;
+    b.uHasNormal.value = textures?.normal ? 1.0 : 0.0;
+    b.uHasRough.value = packedRH || textures?.roughness ? 1.0 : 0.0;
+    b.uHasHeight.value = packedRH || textures?.height ? 1.0 : 0.0;
+    b.uPackedRH.value = packedRH ? 1.0 : 0.0;
+    const tileM = textures?.tileMeters ?? 3.6;
+    b.uTileScale.value = 1.0 / Math.max(0.2, Number.isFinite(tileM) ? tileM : 3.6);
+    const nScale = textures?.normalScale ?? 1.25;
+    b.uNormalScale.value = Math.max(0, Number.isFinite(nScale) ? nScale : 1.25);
   }
 
   setEnabled(enabled: boolean): void {
@@ -314,6 +569,50 @@ export class SubstrateSystem {
 
   getState(): Readonly<SubstrateWeatherState> {
     return this.state;
+  }
+
+  /** Update distance-LOD thresholds dynamically at runtime with ZERO WebGPU shader recompiles. */
+  setLodConfig(patch: Partial<SubstrateLodConfig>): void {
+    this.lodConfig = {
+      stochasticSingleTapMeters: Math.max(
+        0,
+        patch.stochasticSingleTapMeters ?? this.lodConfig.stochasticSingleTapMeters,
+      ),
+      decalReliefMaxMeters: Math.max(
+        1,
+        patch.decalReliefMaxMeters ?? this.lodConfig.decalReliefMaxMeters,
+      ),
+      decalNormalMaxMeters: Math.max(
+        0,
+        patch.decalNormalMaxMeters ?? this.lodConfig.decalNormalMaxMeters,
+      ),
+      decalCullMaxMeters: Math.max(
+        0,
+        patch.decalCullMaxMeters ?? this.lodConfig.decalCullMaxMeters,
+      ),
+      rippleMaxMeters: Math.max(
+        1,
+        patch.rippleMaxMeters ?? this.lodConfig.rippleMaxMeters,
+      ),
+      snowMicroNormalMaxMeters: Math.max(
+        1,
+        patch.snowMicroNormalMaxMeters ?? this.lodConfig.snowMicroNormalMaxMeters,
+      ),
+    };
+    this.syncLodUniforms();
+  }
+
+  getLodConfig(): Readonly<SubstrateLodConfig> {
+    return this.lodConfig;
+  }
+
+  private syncLodUniforms(): void {
+    this.uStochasticLodMeters.value = this.lodConfig.stochasticSingleTapMeters;
+    this.uDecalReliefMax.value = this.lodConfig.decalReliefMaxMeters;
+    this.uDecalNormalMax.value = this.lodConfig.decalNormalMaxMeters;
+    this.uDecalCullMax.value = this.lodConfig.decalCullMaxMeters;
+    this.uRippleMax.value = this.lodConfig.rippleMaxMeters;
+    this.uSnowMicroNormalMax.value = this.lodConfig.snowMicroNormalMaxMeters;
   }
 
   setSunDirection(dir: THREE.Vector3, directSunIntensity?: number): void {
@@ -348,6 +647,18 @@ export class SubstrateSystem {
 
   getEnhancedMaterialCount(): number {
     return this.enhancedMaterialCount;
+  }
+
+  /**
+   * Capture underlying ground/road/sidewalk/curb heights so snowfall progressively averages out
+   * rigid underlying geometry transitions (curbs, steps, gutters, and mesh seams) into smooth
+   * rolling snowdrifts as snow deepens!
+   */
+  captureSurfaceHeights(
+    objects: THREE.Object3D | readonly THREE.Object3D[],
+    options?: SnowEnvelopeCaptureOptions,
+  ): void {
+    this.snowEnvelope.captureFromObjects(objects, options);
   }
 
   /** Advance animated raindrop ripples & surface clock. */
@@ -403,96 +714,241 @@ export class SubstrateSystem {
       allowDisplacement: p.allowSnowDisplacement,
       displacementScale: p.snowDisplacementScale,
       respectPlowedLanes: p.respectPlowedLanes,
+      respectShelter: p.respectShelter,
       field: this.surfaceField,
+      envelope: this.snowEnvelope,
+      useSnowEnvelope: p.useSnowEnvelope,
+      snowTextures: this.snowTexBindings,
+      snowHeightInfluence: p.snowHeightInfluence,
+      uStochasticLodDist: this.uStochasticLodMeters,
+      uSnowMicroNormalMax: this.uSnowMicroNormalMax,
     };
 
     // 1. Vertex-stage 3D Snow Accumulation Deformation (puffs snow drifts & plowed snow berms
     // along true world +Y regardless of mesh rotation or non-uniform scale, tapering smoothly
     // to 0 at every boundary/roof/curb edge when `useEdgeTaper: true`!)
+    let vertexLiftVarying: any;
+    let moundGradVarying: any;
     if (p.allowSnowDisplacement && p.snowDisplacementScale > 0 && p.snowWeight > 0) {
-      mat.positionNode = Fn(() => {
+      const rawVertexLiftNode = Fn(() => {
         const basePos: any = prevPosNode ? vec3(prevPosNode) : positionLocal;
         const worldP = modelWorldMatrix.mul(vec4(basePos, 1.0)).xyz;
         const worldN = normalize(modelWorldMatrix.mul(vec4(normalLocal, 0.0)).xyz);
-        let liftY = evaluateSnowDisplacementY(worldP.xz, worldN.y, snowParams);
-        if (p.useEdgeTaper) {
-          const edgeW = clamp(attribute(SNOW_EDGE_WEIGHT_ATTR, 'float'), 0.0, 1.0);
-          liftY = liftY.mul(edgeW);
-        }
+        return evaluateSnowDisplacementY(worldP.xz, worldN.y, snowParams, worldP.y);
+      })();
+
+      const vertexLiftNode = p.useEdgeTaper
+        ? rawVertexLiftNode.mul(clamp(attribute(SNOW_EDGE_WEIGHT_ATTR, 'float'), 0.0, 1.0))
+        : rawVertexLiftNode;
+
+      vertexLiftVarying = varying(vertexLiftNode, 'vSubstrateSnowLift');
+
+      if (p.useEdgeTaper) {
+        const moundGradNode = Fn(() => {
+          const gradLocal = attribute(SNOW_MOUND_GRAD_ATTR, 'vec3');
+          const gradWorld = modelWorldMatrix.mul(vec4(gradLocal, 0.0)).xyz;
+          return gradWorld.xz.mul(rawVertexLiftNode);
+        })();
+        moundGradVarying = varying(moundGradNode, 'vSubstrateMoundGrad');
+      }
+
+      mat.positionNode = Fn(() => {
+        const basePos: any = prevPosNode ? vec3(prevPosNode) : positionLocal;
         const localUp = modelWorldMatrixInverse.mul(vec4(0.0, 1.0, 0.0, 0.0)).xyz;
-        return basePos.add(localUp.mul(liftY));
+        return basePos.add(localUp.mul(vertexLiftNode));
       })();
     }
 
-    // Evaluate shared Substrate slab graph once so Three.js TSL CSE-deduplicates all noise &
-    // surface-field lookups across albedo, roughness, metalness, normal & emissive outputs!
-    // Using materialColor/materialRoughness/materialMetalness/materialNormal/materialEmissive
-    // automatically preserves existing PBR texture maps (map, normalMap, roughnessMap, etc.)
-    // and live runtime property updates!
-    const baseSlab: SubstrateSlab = {
-      albedo: prevColorNode ? vec3(prevColorNode) : vec3(materialColor),
-      roughness: prevRoughNode ? float(prevRoughNode) : materialRoughness,
-      metalness: prevMetalNode ? float(prevMetalNode) : materialMetalness,
-      normalView: prevNormalNode ? normalize(vec3(prevNormalNode)) : materialNormal,
-      height: p.heightNode ? clamp(float(p.heightNode), 0.0, 1.0) : float(0.5),
-      emissive: prevEmissiveNode ? vec3(prevEmissiveNode) : materialEmissive,
-    };
-
-    // Stage A: Road Variability & Wear (aggregate patching, tire tracks, tar cracks)
-    const wearEval =
-      p.roadWearWeight > 0
-        ? evaluateRoadWear(baseSlab, {
-            uRoadWear: this.uRoadWear,
-            uEnabled: this.uEnabled,
-            materialWearWeight: p.roadWearWeight,
-            field: this.surfaceField,
-          })
-        : { slab: baseSlab, wearMask: float(0.0) };
-
-    // Stage B: Rain Wetness (porosity darkening) & Height-Lerped Standing Puddles with Ripples
-    const wetEval = evaluateWetnessAndPuddles(wearEval.slab, {
-      uWetness: this.uWetness,
-      uRainIntensity: this.uRainIntensity,
-      uPuddleAmount: this.uPuddleAmount,
-      uTime: this.uTime,
-      uEnabled: this.uEnabled,
-      porosity: p.porosity,
-      allowPuddles: p.allowPuddles,
-      field: this.surfaceField,
-    });
-
-    // Stage C: Snow Accumulation, Plowed Road Berms, Drift Relief Normals & Crystal Sparkle
-    const snowEval = evaluateSnowAccumulation(wetEval.slab, snowParams);
+    // Pass 1 (FRAGMENT): Evaluate the entire Substrate PBR slab pipeline ONCE inside a single
+    // struct-returning Fn (eliminates 8x select()-branch duplication across color/roughness/metalness/emissive!).
+    const baseHeightNode: any = p.heightNode ? clamp(float(p.heightNode), 0.0, 1.0) : float(0.5);
     const uVizMode = this.uVizMode;
 
-    const vizSnow = mix(vec3(0.08, 0.1, 0.14), vec3(0.85, 0.96, 1.0), snowEval.snowMask).add(
-      vec3(0.28, 0.12, 0.0).mul(snowEval.bermMask),
-    );
-    const dispNorm = clamp(
-      evaluateSnowDisplacementY(positionWorld.xz, normalWorldGeometry.y, snowParams).mul(3.5),
-      0.0,
-      1.0,
-    );
-    const vizDisp = mix(vec3(0.06, 0.08, 0.16), vec3(0.18, 0.96, 0.72), dispNorm);
-    const vizWet = mix(
-      vec3(0.08, 0.09, 0.11),
-      mix(vec3(0.12, 0.38, 0.75), vec3(0.25, 0.92, 1.0), wetEval.puddleMask),
-      wetEval.wetMask,
-    );
-    const vizWear = mix(vec3(0.1, 0.1, 0.12), vec3(0.96, 0.56, 0.18), wearEval.wearMask);
+    const fragOut: any = (Fn(() => {
+      const baseSlab: SubstrateSlab = {
+        albedo: prevColorNode ? vec3(prevColorNode) : vec3(materialColor),
+        roughness: prevRoughNode ? float(prevRoughNode) : materialRoughness,
+        metalness: prevMetalNode ? float(prevMetalNode) : materialMetalness,
+        normalView: vec3(0.0, 0.0, 1.0),
+        height: baseHeightNode,
+        // Keep base materialEmissive out of the colorNode-reachable struct so Three.js ShadowMaterial
+        // (which has no .emissive Color) never tries to bind material.emissive during shadow passes!
+        emissive: vec3(0.0),
+      };
 
-    let finalColor: any = snowEval.slab.albedo;
-    finalColor = select(uVizMode.greaterThan(0.5).and(uVizMode.lessThan(1.5)), vizSnow, finalColor);
-    finalColor = select(uVizMode.greaterThan(1.5).and(uVizMode.lessThan(2.5)), vizDisp, finalColor);
-    finalColor = select(uVizMode.greaterThan(2.5).and(uVizMode.lessThan(3.5)), vizWet, finalColor);
-    finalColor = select(uVizMode.greaterThan(3.5), vizWear, finalColor);
+      // Stage A: Road Variability & Wear (aggregate patching, tire tracks, tar cracks)
+      const wearEval =
+        p.roadWearWeight > 0
+          ? evaluateRoadWear(
+              baseSlab,
+              {
+                uRoadWear: this.uRoadWear,
+                uEnabled: this.uEnabled,
+                materialWearWeight: p.roadWearWeight,
+                field: this.surfaceField,
+              },
+              { skipNormal: true },
+            )
+          : { slab: baseSlab, wearMask: float(0.0) };
 
+      // Stage A2: Projected PBR Decals (O(1) 64×64 spatial grid + POM relief + distance LODs!)
+      const decalEval = evaluateProjectedDecals(
+        wearEval.slab,
+        {
+          decals: this.decals,
+          field: this.surfaceField,
+          uRoadWear: this.uRoadWear,
+          uEnabled: this.uEnabled,
+          uSunDir: this.uSunDir,
+          uSunIntensity: this.uSunIntensity,
+          uDecalReliefMax: this.uDecalReliefMax,
+          uDecalNormalMax: this.uDecalNormalMax,
+          uDecalCullMax: this.uDecalCullMax,
+          receiveDecals: p.receiveDecals,
+        },
+        { skipNormal: true },
+      );
+
+      // Stage A3: Post-Decal Road Grime, Gutter Silt & Dirty Asphalt Over-Layer (unifies lines into worn street!)
+      const postGrimeEval =
+        p.roadWearWeight > 0
+          ? evaluatePostDecalRoadGrime(decalEval.slab, {
+              uRoadWear: this.uRoadWear,
+              uEnabled: this.uEnabled,
+              materialWearWeight: p.roadWearWeight,
+              field: this.surfaceField,
+            })
+          : { slab: decalEval.slab, grimeMask: float(0.0) };
+
+      // Stage B: Rain Wetness & Height-Lerped Standing Puddles (with distance-gated ripples!)
+      const wetEval = evaluateWetnessAndPuddles(
+        postGrimeEval.slab,
+        {
+          uWetness: this.uWetness,
+          uRainIntensity: this.uRainIntensity,
+          uPuddleAmount: this.uPuddleAmount,
+          uTime: this.uTime,
+          uEnabled: this.uEnabled,
+          porosity: p.porosity,
+          allowPuddles: p.allowPuddles,
+          respectShelter: p.respectShelter,
+          field: this.surfaceField,
+          uRippleMaxDist: this.uRippleMax,
+        },
+        { skipNormal: true },
+      );
+
+      // Stage C: Snow Accumulation, Plowed Berms & Crystal Sparkle
+      const snowEval = evaluateSnowAccumulation(
+        wetEval.slab,
+        snowParams,
+        vertexLiftVarying,
+        moundGradVarying,
+        { skipNormal: true },
+      );
+
+      const outColor = vec3(snowEval.slab.albedo).toVar();
+      const outRough = float(snowEval.slab.roughness).toVar();
+      const outMetal = float(snowEval.slab.metalness).toVar();
+      const outEmissive = vec3(snowEval.slab.emissive ?? vec3(0.0)).toVar();
+
+      // Debug visualization overrides only execute when a diagnostic viz mode is active!
+      If(uVizMode.greaterThan(float(0.5)), () => {
+        If(uVizMode.lessThan(float(1.5)), () => {
+          outColor.assign(
+            mix(vec3(0.08, 0.1, 0.14), vec3(0.85, 0.96, 1.0), snowEval.snowMask).add(
+              vec3(0.28, 0.12, 0.0).mul(snowEval.bermMask),
+            ),
+          );
+        })
+          .ElseIf(uVizMode.lessThan(float(2.5)), () => {
+            const dispSample =
+              vertexLiftVarying ?? evaluateSnowDisplacementY(positionWorld.xz, normalWorldGeometry.y, snowParams);
+            const dispNorm = clamp(dispSample.mul(3.5), 0.0, 1.0);
+            outColor.assign(mix(vec3(0.06, 0.08, 0.16), vec3(0.18, 0.96, 0.72), dispNorm));
+          })
+          .ElseIf(uVizMode.lessThan(float(3.5)), () => {
+            outColor.assign(
+              mix(
+                vec3(0.08, 0.09, 0.11),
+                mix(vec3(0.12, 0.38, 0.75), vec3(0.25, 0.92, 1.0), wetEval.puddleMask),
+                wetEval.wetMask,
+              ),
+            );
+          })
+          .ElseIf(uVizMode.lessThan(float(4.5)), () => {
+            outColor.assign(
+              mix(
+                vec3(0.1, 0.1, 0.12),
+                vec3(0.96, 0.56, 0.18),
+                clamp(wearEval.wearMask.add(postGrimeEval.grimeMask.mul(0.55)), 0.0, 1.0),
+              ),
+            );
+          })
+          .Else(() => {
+            outColor.assign(mix(vec3(0.08, 0.09, 0.12), vec3(0.95, 0.32, 0.82), decalEval.decalMask));
+          });
+        outRough.assign(float(0.85));
+        outMetal.assign(float(0.0));
+        outEmissive.assign(vec3(0.0));
+      });
+
+      return SubstrateFragOutStruct(outColor, vec2(outRough, outMetal), outEmissive);
+    })() as any).toVar('substrateFragOut');
+
+    // Pass 2 (NORMAL): Clean normal-only chain with distance LODs & zero Pass-1 albedo/decal-surface leakage!
+    const normalChain = Fn(() => {
+      let nView: any = prevNormalNode ? normalize(vec3(prevNormalNode)) : materialNormal;
+      if (p.roadWearWeight > 0) {
+        nView = evaluateRoadWearNormalView(nView, {
+          uRoadWear: this.uRoadWear,
+          uEnabled: this.uEnabled,
+          materialWearWeight: p.roadWearWeight,
+          field: this.surfaceField,
+          uNormalLodMax: this.uDecalNormalMax,
+        });
+      }
+      if (p.receiveDecals) {
+        nView = evaluateDecalNormalView(nView, {
+          decals: this.decals,
+          field: this.surfaceField,
+          uRoadWear: this.uRoadWear,
+          uEnabled: this.uEnabled,
+          uSunDir: this.uSunDir,
+          uSunIntensity: this.uSunIntensity,
+          uDecalReliefMax: this.uDecalReliefMax,
+          uDecalNormalMax: this.uDecalNormalMax,
+          uDecalCullMax: this.uDecalCullMax,
+          receiveDecals: p.receiveDecals,
+        });
+      }
+      if (p.allowPuddles) {
+        nView = evaluateWetnessNormalView(nView, baseHeightNode, {
+          uWetness: this.uWetness,
+          uRainIntensity: this.uRainIntensity,
+          uPuddleAmount: this.uPuddleAmount,
+          uTime: this.uTime,
+          uEnabled: this.uEnabled,
+          porosity: p.porosity,
+          allowPuddles: p.allowPuddles,
+          respectShelter: p.respectShelter,
+          field: this.surfaceField,
+          uRippleMaxDist: this.uRippleMax,
+        });
+      }
+      nView = evaluateSnowNormalView(nView, baseHeightNode, snowParams, vertexLiftVarying, moundGradVarying);
+      return nView;
+    })();
+
+    const fragColor: any = fragOut.get('color');
+    const fragRm: any = fragOut.get('rm');
+    const baseEmissive: any = prevEmissiveNode ? vec3(prevEmissiveNode) : materialEmissive;
     const preserveMapAlpha = !prevColorNode && Boolean(mat.map) && (mat.alphaTest > 0 || mat.transparent);
-    mat.colorNode = preserveMapAlpha ? vec4(finalColor, (materialColor as any).a) : finalColor;
-    mat.roughnessNode = select(uVizMode.greaterThan(0.5), float(0.85), snowEval.slab.roughness);
-    mat.metalnessNode = select(uVizMode.greaterThan(0.5), float(0.0), snowEval.slab.metalness);
-    mat.normalNode = snowEval.slab.normalView;
-    mat.emissiveNode = select(uVizMode.greaterThan(0.5), vec3(0.0), snowEval.slab.emissive ?? vec3(0.0));
+    mat.colorNode = preserveMapAlpha ? vec4(fragColor, (materialColor as any).a) : vec4(fragColor, float(1.0));
+    mat.roughnessNode = fragRm.x;
+    mat.metalnessNode = fragRm.y;
+    mat.normalNode = normalChain;
+    mat.emissiveNode = fragOut.get('emissive').add(baseEmissive);
   }
 
   /**
@@ -519,7 +975,26 @@ export class SubstrateSystem {
 
   dispose(): void {
     this.surfaceField.dispose();
+    this.snowEnvelope.dispose();
+    this.decals.dispose();
+    this.snowFallbackWhite.dispose();
+    this.snowFallbackNormal.dispose();
+    this.snowFallbackRough.dispose();
+    this.snowFallbackHeight.dispose();
   }
+}
+
+function makeSnowFallbackTex(rgba: [number, number, number, number], srgb: boolean): THREE.DataTexture {
+  const tex = new THREE.DataTexture(new Uint8Array(rgba), 1, 1, THREE.RGBAFormat);
+  tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  // Match mipmapped 4K/KTX2 filter mode so swapping fallback -> 512px -> 4K/KTX2 never invalidates pipeline cache!
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.needsUpdate = true;
+  return tex;
 }
 
 function clampNum(x: number, lo: number, hi: number): number {
