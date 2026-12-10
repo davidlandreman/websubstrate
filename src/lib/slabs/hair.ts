@@ -74,11 +74,11 @@ export interface SubstrateHairMaterialHandle {
 export function createSubstrateHairMaterial(
   options: SubstrateHairParams = {},
 ): SubstrateHairMaterialHandle {
+  const deriveTipColor = (c: THREE.Color) =>
+    new THREE.Color(Math.min(1, c.r * 1.18), Math.min(1, c.g * 1.12), Math.min(1, c.b * 1.05));
   const baseCol = new THREE.Color(options.baseColor ?? '#2a1d15');
   const tipCol =
-    options.tipColor !== undefined
-      ? new THREE.Color(options.tipColor)
-      : baseCol.clone().lerp(new THREE.Color('#c8a47c'), 0.16);
+    options.tipColor !== undefined ? new THREE.Color(options.tipColor) : deriveTipColor(baseCol);
   const keyDir = new THREE.Vector3(
     options.keyLightDir?.[0] ?? 0.55,
     options.keyLightDir?.[1] ?? 0.65,
@@ -102,84 +102,64 @@ export function createSubstrateHairMaterial(
   const strandAO = strandMeta.y;
   const clumpShade = strandMeta.z;
 
-  // Longitudinal combed fiber grooves across the hair card width (uv.x)
-  const fiberFreq = vec2(uvCoord.x.mul(22.0).add(strandSeed.mul(19.0)), uvCoord.y.mul(3.5));
+  // Fine combed longitudinal hair-strand striations along uv.x (seamless tiled inner volume texture)
+  const fiberFreq = vec2(uvCoord.x.mul(72.0).add(strandSeed.mul(19.0)), uvCoord.y.mul(4.5));
   const fiberStripe = substrateValueNoise(fiberFreq);
-  const fineFiber = substrateValueNoise(vec2(uvCoord.x.mul(48.0).add(strandSeed.mul(31.0)), uvCoord.y.mul(5.0)));
-  const fiberFactor = mix(float(0.76).add(fiberStripe.mul(0.28).add(fineFiber.mul(0.14))), float(1.0), uStylized.mul(0.65));
+  const fineFiber = substrateValueNoise(vec2(uvCoord.x.mul(168.0).add(strandSeed.mul(31.0)), uvCoord.y.mul(7.0)));
+  const fiberFactor = mix(float(0.62).add(fiberStripe.mul(0.28).add(fineFiber.mul(0.18))), float(1.0), uStylized.mul(0.65));
 
-  // Root-to-tip melanin gradient & organic per-strand salt-and-pepper graying
+  // Root-to-tip melanin gradient & organic salt-and-pepper graying matching outer Marschner strands
   const rootToTip = clamp(uvCoord.y, 0.0, 1.0);
   let hairColor: any = mix(uBaseColor, uTipColor, smoothstep(0.25, 1.0, rootToTip));
 
-  // Subtle per-strand natural brightness shift
+  // Subtle per-lock natural brightness shift
   const strandJitter = float(0.84).add(strandSeed.mul(0.32));
   hairColor = hairColor.mul(strandJitter);
 
-  // Salt-and-pepper graying: strands whose random seed falls below uGrayness turn silver-white
-  const graySelector = smoothstep(uGrayness.add(0.08), uGrayness.sub(0.08), strandSeed.mul(0.92).add(fiberStripe.mul(0.08)));
-  const silverCol = vec3(0.78, 0.79, 0.81);
+  // Salt-and-pepper graying: strands whose fine fiber noise falls below uGrayness turn silver-white
+  const grayNoise = strandSeed.mul(0.45).add(fiberStripe.mul(0.35)).add(fineFiber.mul(0.20));
+  const graySelector = smoothstep(uGrayness.add(0.08), uGrayness.sub(0.08), grayNoise);
+  const silverCol = vec3(0.72, 0.73, 0.76);
   hairColor = mix(hairColor, silverCol, clamp(graySelector.mul(smoothstep(0.0, 0.05, uGrayness)), 0.0, 0.92));
 
-  // Root occlusion + clump depth
-  const rootDarken = mix(float(1.0).sub(uRootOcclusion.mul(0.62)), float(1.0), smoothstep(0.0, 0.35, rootToTip));
-  const finalAlbedo = hairColor.mul(fiberFactor).mul(rootDarken).mul(strandAO).mul(clumpShade);
+  // Deep interior hair-core self-occlusion (tucks seamlessly dark behind the bright Marschner outer strands!)
+  const rootDarken = mix(float(1.0).sub(uRootOcclusion.mul(0.68)), float(1.0), smoothstep(0.0, 0.42, rootToTip));
+  const coreDepthShade = float(0.66);
+  const finalAlbedo = hairColor.mul(fiberFactor).mul(rootDarken).mul(strandAO).mul(clumpShade).mul(coreDepthShade);
 
-  // Smooth Kajiya-Kay / Marschner-inspired dual-lobe anisotropic specular along vertical hair flow
-  // (using smooth view-up tangent projected onto normalView instead of faceted dFdy!)
+  // Keep normal/view references clean for smooth inner-core lighting
   const nView = normalize(normalView);
   const upView = normalize(cameraViewMatrix.mul(vec4(0.0, 1.0, 0.0, 0.0)).xyz);
   const rawTan = upView.sub(nView.mul(dot(upView, nView)));
   const tanLen = max(rawTan.length(), float(1e-4));
   const strandTangent = rawTan.div(tanLen);
-
   const viewDir = normalize(positionViewDirection);
   const keyDirView = normalize(cameraViewMatrix.mul(vec4(uKeyLightDir, 0.0)).xyz);
   const halfVec = normalize(viewDir.add(keyDirView));
-
-  // Primary shifted tangent (R lobe) & secondary shifted tangent (TRT hair-tinted lobe)
-  const shiftNoise = fiberStripe.sub(0.5).mul(0.14);
-  const tPrimary = normalize(strandTangent.add(nView.mul(shiftNoise.add(0.10))));
-  const tSecondary = normalize(strandTangent.add(nView.mul(shiftNoise.sub(0.12))));
-
-  const tdoth1 = dot(tPrimary, halfVec);
-  const sinTH1 = sqrt(max(float(1.0).sub(tdoth1.mul(tdoth1)), float(0.0)));
+  const tSecondary = normalize(strandTangent.add(nView.mul(fiberStripe.sub(0.5).mul(0.14))));
   const tdoth2 = dot(tSecondary, halfVec);
   const sinTH2 = sqrt(max(float(1.0).sub(tdoth2.mul(tdoth2)), float(0.0)));
-
-  const expPrimary = mix(float(72.0), float(22.0), clamp(uRoughness, 0.15, 0.9));
-  const expSecondary = mix(float(28.0), float(10.0), clamp(uRoughness, 0.15, 0.9));
-  const ndlMask = smoothstep(0.02, 0.55, dot(nView, keyDirView));
-
-  const primaryLobe = pow(sinTH1, expPrimary).mul(0.09);
-  const secondaryLobe = pow(sinTH2, expSecondary).mul(0.14);
-
-  // Stylized graphic angel-ring halo band when uStylized > 0
-  const stylizedBand = smoothstep(0.88, 0.96, sinTH1).mul(0.16);
-
-  // Scale specular gently with hair color so dark black/espresso hair stays rich & never blows out white!
-  const specTint = hairColor.mul(0.85).add(vec3(0.08, 0.075, 0.07));
-  const realisticSpec = specTint
-    .mul(primaryLobe)
-    .add(hairColor.mul(1.15).mul(secondaryLobe));
-  const stylizedSpec = specTint.mul(1.15).mul(stylizedBand);
-
-  const anisotropicSpec = mix(realisticSpec, stylizedSpec, uStylized)
+  const ndlMask = smoothstep(0.05, 0.65, dot(nView, keyDirView));
+  const subtleCoreSheen = hairColor
+    .mul(pow(sinTH2, float(20.0)))
+    .mul(0.06)
     .mul(uSpecularIntensity)
     .mul(ndlMask)
     .mul(rootDarken)
     .mul(strandAO);
 
   const material = new MeshPhysicalNodeMaterial({
-    roughness: 0.48,
+    roughness: 0.74,
     metalness: 0.0,
     side: THREE.DoubleSide,
   });
 
   material.colorNode = vec4(finalAlbedo, float(1.0));
-  material.roughnessNode = clamp(uRoughness.add(0.14).sub(fiberStripe.mul(0.06)), 0.22, 0.9);
+  material.roughnessNode = clamp(uRoughness.add(0.32).sub(fiberStripe.mul(0.08)), 0.48, 0.94);
   material.metalnessNode = float(0.0);
-  material.emissiveNode = anisotropicSpec;
+  material.specularIntensityNode = float(0.14);
+  material.aoNode = clamp(rootDarken.mul(strandAO).mul(0.78), 0.20, 1.0);
+  material.emissiveNode = subtleCoreSheen;
 
   const uniforms = {
     uBaseColor,
@@ -199,7 +179,7 @@ export function createSubstrateHairMaterial(
       if (patch.baseColor !== undefined) {
         uBaseColor.value.set(patch.baseColor);
         if (patch.tipColor === undefined) {
-          uTipColor.value.copy(uBaseColor.value).lerp(new THREE.Color('#c8a47c'), 0.16);
+          uTipColor.value.copy(deriveTipColor(uBaseColor.value));
         }
       }
       if (patch.tipColor !== undefined) uTipColor.value.set(patch.tipColor);

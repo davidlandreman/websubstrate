@@ -6,9 +6,18 @@ export {
 } from './skin';
 
 export {
+  createSubstrateCaruncleMaterial,
   createSubstrateEyeMaterial,
+  createSubstrateEyeOcclusionMaterial,
+  createSubstrateTearMeniscusMaterial,
+  type SubstrateCaruncleHandle,
+  type SubstrateCaruncleParams,
   type SubstrateEyeMaterialHandle,
+  type SubstrateEyeOcclusionHandle,
+  type SubstrateEyeOcclusionParams,
   type SubstrateEyeParams,
+  type SubstrateTearMeniscusHandle,
+  type SubstrateTearMeniscusParams,
 } from './eye';
 
 export {
