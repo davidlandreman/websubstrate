@@ -118,3 +118,26 @@ export {
   applySnowEdgeTaper,
   type SnowEdgeTaperOptions,
 } from './geometry/snowMound';
+
+export {
+  SKIN_MASK_ATTR,
+  STRAND_AO_ATTR,
+  STRAND_PARAMS_ATTR,
+  STRAND_TANGENT_ATTR,
+  createSubstrateClothMaterial,
+  createSubstrateEyeMaterial,
+  createSubstrateHairMaterial,
+  createSubstrateSkinMaterial,
+  createSubstrateStrandHairMaterial,
+  type ClothWeaveType,
+  type SubstrateClothMaterialHandle,
+  type SubstrateClothParams,
+  type SubstrateEyeMaterialHandle,
+  type SubstrateEyeParams,
+  type SubstrateHairMaterialHandle,
+  type SubstrateHairParams,
+  type SubstrateSkinMaterialHandle,
+  type SubstrateSkinParams,
+  type SubstrateStrandHairMaterialHandle,
+  type SubstrateStrandHairParams,
+} from './slabs';
