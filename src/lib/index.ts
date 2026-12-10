@@ -19,6 +19,7 @@ export {
   type DecalSurfaceMask,
   type ProjectedDecalDesc,
   type SubstrateDecalAtlas,
+  type WallDecalDesc,
   type WorldDecalResources,
   type WorldDecalSystemOptions,
 } from './fields/WorldDecalSystem';
@@ -78,6 +79,16 @@ export {
   type RoadWearEvaluation,
   type RoadWearParams,
 } from './modifiers/roadWear';
+
+export {
+  evaluateBuildingWeathering,
+  evaluateBuildingWeatheringNormalView,
+  type BuildingColorInput,
+  type BuildingMasonryStyle,
+  type BuildingWeatheringEvaluation,
+  type BuildingWeatheringOptions,
+  type BuildingWeatheringParams,
+} from './modifiers/buildingWeathering';
 
 export {
   evaluateSidewalkJoints,

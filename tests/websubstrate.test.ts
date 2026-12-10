@@ -418,4 +418,79 @@ describe('WebSubstrate Core & Surface Fields', () => {
 
     sub.dispose();
   });
+
+  it('supports buildingWeathering masonry styles, cracks, roof patina, and vertical addWallDecal projection', () => {
+    const sub = new SubstrateSystem();
+
+    const rawBrickMat = new MeshStandardNodeMaterial({ color: '#9c4b39', roughness: 0.85 });
+    sub.enhanceMaterial(rawBrickMat, {
+      preset: 'building_wall',
+      buildingWeathering: {
+        masonryStyle: 'raw_brick',
+        mortarColor: '#a8a296',
+        dirtStrength: 0.65,
+        rainStreakStrength: 0.35,
+        crackStrength: 0.3,
+      },
+    });
+    expect(rawBrickMat.colorNode).not.toBeNull();
+    expect(rawBrickMat.normalNode).not.toBeNull();
+
+    const paintedBrickMat = new MeshStandardNodeMaterial({ color: '#c4b8a4', roughness: 0.72 });
+    sub.enhanceMaterial(paintedBrickMat, {
+      preset: 'building_wall',
+      buildingWeathering: {
+        masonryStyle: 'painted_brick',
+        paintWearStrength: 0.25,
+        undercoatColor: '#8d4c3b',
+        dirtStrength: 0.5,
+      },
+    });
+    expect(paintedBrickMat.colorNode).not.toBeNull();
+    expect(paintedBrickMat.normalNode).not.toBeNull();
+
+    const roofMat = new MeshStandardNodeMaterial({ color: '#50565c', roughness: 0.8 });
+    sub.enhanceMaterial(roofMat, {
+      preset: 'roof',
+      buildingWeathering: {
+        dirtStrength: 0,
+        rainStreakStrength: 0,
+        roofPatinaStrength: 0.55,
+      },
+    });
+    expect(roofMat.colorNode).not.toBeNull();
+
+    // Vertical wall decal encodes surfaceMask === 1.0, yaw from outward normal, and halfHeightY = height / 2
+    const wallIdx = sub.decals.addWallDecal({
+      x: 4,
+      y: 2.2,
+      z: -3,
+      width: 2.4,
+      height: 3.0,
+      depth: 0.5,
+      normalX: 1,
+      normalZ: 0,
+      opacity: 0.8,
+      normalStrength: 0.9,
+      heightBias: -0.2,
+    });
+    expect(wallIdx).toBe(0);
+    sub.decals.commit();
+    const raw = sub.decals.resources.dataTexture.image.data as Float32Array;
+    const baseOff = sub.decals.resources.gridRes * sub.decals.resources.gridRes * 4;
+    // Texel 0.w = 1 / halfHeightY = 1 / 1.5
+    expect(raw[baseOff + 3]).toBeCloseTo(1 / 1.5, 4);
+    // Texel 1: (2/width, 2/depth, cos(PI/2), sin(PI/2))
+    expect(raw[baseOff + 4]).toBeCloseTo(2 / 2.4, 4);
+    expect(raw[baseOff + 5]).toBeCloseTo(2 / 0.5, 4);
+    expect(raw[baseOff + 6]).toBeCloseTo(0, 4);
+    expect(raw[baseOff + 7]).toBeCloseTo(1, 4);
+    // Texel 4.z = surfaceMask (1.0 = wall)
+    expect(raw[baseOff + 18]).toBeCloseTo(1.0, 4);
+
+    rawBrickMat.dispose();
+    paintedBrickMat.dispose();
+    roofMat.dispose();
+    sub.dispose();
+  });
 });

@@ -51,6 +51,11 @@ import {
   evaluateSidewalkJointsNormalView,
   type SidewalkJointOptions,
 } from './modifiers/sidewalk';
+import {
+  evaluateBuildingWeathering,
+  evaluateBuildingWeatheringNormalView,
+  type BuildingWeatheringOptions,
+} from './modifiers/buildingWeathering';
 import { SNOW_EDGE_WEIGHT_ATTR, SNOW_MOUND_GRAD_ATTR } from './geometry/snowMound';
 import {
   evaluateSnowAccumulation,
@@ -146,6 +151,12 @@ export interface SubstrateMaterialProfile {
    * Off by default so it never clashes with baked tile textures; pass `{}` for realistic defaults.
    */
   readonly sidewalkJoints?: SidewalkJointOptions;
+  /**
+   * Opt-in architectural masonry blending (`raw_brick`, `painted_brick`, `stone_ashlar`),
+   * Height-Lerped ground-splash dirt, vertical rain-runoff streaks, brittle hairline cracks,
+   * and roof patina. Driven by `heightNode` when provided.
+   */
+  readonly buildingWeathering?: BuildingWeatheringOptions;
 }
 
 export interface SubstrateWeatherState {
@@ -248,6 +259,7 @@ interface ResolvedMaterialProfile {
   readonly receiveDecals: boolean;
   readonly heightNode?: any;
   readonly sidewalkJoints?: SidewalkJointOptions;
+  readonly buildingWeathering?: BuildingWeatheringOptions;
 }
 
 const PRESET_DEFAULTS: Readonly<Record<SubstrateSurfacePreset, ResolvedMaterialProfile>> = {
@@ -403,6 +415,7 @@ export function resolveSubstrateProfile(profile: SubstrateMaterialProfile = {}):
     receiveDecals: profile.receiveDecals ?? base.receiveDecals,
     heightNode: profile.heightNode,
     sidewalkJoints: profile.sidewalkJoints,
+    buildingWeathering: profile.buildingWeathering,
   };
 }
 
@@ -805,11 +818,24 @@ export class SubstrateSystem {
           )
         : { slab: baseSlab, jointMask: float(0.0) };
 
+      // Stage A0b: Opt-in architectural masonry blending, Height-Lerped dirt, rain streaks, hairline cracks & roof patina
+      const buildingEval = p.buildingWeathering
+        ? evaluateBuildingWeathering(
+            sidewalkEval.slab,
+            {
+              uEnabled: this.uEnabled,
+              uNormalLodMax: this.uDecalNormalMax,
+              options: p.buildingWeathering,
+            },
+            { skipNormal: true },
+          )
+        : { slab: sidewalkEval.slab, weatheringMask: float(0.0) };
+
       // Stage A: Road Variability & Wear (aggregate patching, tire tracks, tar cracks)
       const wearEval =
         p.roadWearWeight > 0
           ? evaluateRoadWear(
-              sidewalkEval.slab,
+              buildingEval.slab,
               {
                 uRoadWear: this.uRoadWear,
                 uEnabled: this.uEnabled,
@@ -818,7 +844,7 @@ export class SubstrateSystem {
               },
               { skipNormal: true },
             )
-          : { slab: sidewalkEval.slab, wearMask: float(0.0) };
+          : { slab: buildingEval.slab, wearMask: float(0.0) };
 
       // Stage A2: Projected PBR Decals (O(1) 64×64 spatial grid + POM relief + distance LODs!)
       const decalEval = evaluateProjectedDecals(
@@ -934,6 +960,13 @@ export class SubstrateSystem {
           uRoadWear: this.uRoadWear,
           uNormalLodMax: this.uDecalNormalMax,
           options: p.sidewalkJoints,
+        });
+      }
+      if (p.buildingWeathering) {
+        nView = evaluateBuildingWeatheringNormalView(nView, {
+          uEnabled: this.uEnabled,
+          uNormalLodMax: this.uDecalNormalMax,
+          options: p.buildingWeathering,
         });
       }
       if (p.roadWearWeight > 0) {

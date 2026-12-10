@@ -131,6 +131,43 @@ export interface ProjectedDecalDesc {
   readonly maxDistance?: number;
 }
 
+export interface WallDecalDesc {
+  /** World-space center `(x, y, z)` on or near the wall surface (meters). */
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  /** Horizontal width along the wall face in meters. */
+  readonly width: number;
+  /** Vertical height along the wall face in meters. */
+  readonly height: number;
+  /** Projection depth perpendicular to the wall in meters (default `0.45`; prevents bleeding through thin walls). */
+  readonly depth?: number;
+  /**
+   * Outward wall normal XZ `(normalX, normalZ)` pointing away from the facade.
+   * Mutually optional with `yaw` (`yaw = Math.atan2(normalX, normalZ)`).
+   */
+  readonly normalX?: number;
+  readonly normalZ?: number;
+  /** Outward facing yaw in radians (`0` = facing `+Z`, `PI/2` = facing `+X`). Ignored when `normalX`/`normalZ` are provided. */
+  readonly yaw?: number;
+  /** Atlas UV sub-rectangle (defaults to full `[0, 0, 1, 1]`). */
+  readonly atlasRect?: DecalAtlasRect;
+  /** Linear or hex RGB tint multiplier (default `#ffffff`). */
+  readonly tint?: string | THREE.Color;
+  /** Master decal opacity multiplier in `[0, 1]` (default `1.0`). */
+  readonly opacity?: number;
+  /** Tangent-space normal perturbation strength (default `0.75`). */
+  readonly normalStrength?: number;
+  /** Signed micro-height bias added to `baseSlab.height` (e.g. `-0.25` for recessed cracks). */
+  readonly heightBias?: number;
+  /** Optional 3D POM relief depth in meters (default `0.0`). */
+  readonly parallaxDepth?: number;
+  /** Optional directional micro-self-shadowing strength in `[0, 1]`. */
+  readonly shadowStrength?: number;
+  /** Optional per-decal maximum draw distance in meters (`0` = inherit global `decalCullMaxMeters`). */
+  readonly maxDistance?: number;
+}
+
 export interface DecalRibbonOptions {
   /** World Y elevation of the ribbon surface (e.g. `0.05` for road surface). */
   readonly y: number;
@@ -406,6 +443,41 @@ export class WorldDecalSystem {
 
     this.dirty = true;
     return idx;
+  }
+
+  /**
+   * Add a vertical projected PBR wall decal (building cracks, water stains, grime streaks,
+   * posters, signage) mapped cleanly in `(horizontalAlongWall, verticalY)` coordinates on
+   * any arbitrarily rotated facade. Returns its index, or `-1` if full.
+   */
+  addWallDecal(desc: WallDecalDesc): number {
+    let yaw = desc.yaw ?? 0;
+    if (desc.normalX !== undefined || desc.normalZ !== undefined) {
+      const nx = desc.normalX ?? 0;
+      const nz = desc.normalZ ?? 1;
+      if (nx * nx + nz * nz > 1e-8) {
+        yaw = Math.atan2(nx, nz);
+      }
+    }
+    return this.addDecal({
+      x: desc.x,
+      y: desc.y,
+      z: desc.z,
+      width: desc.width,
+      length: Math.max(0.06, desc.depth ?? 0.45),
+      halfHeightY: Math.max(0.04, desc.height * 0.5),
+      yaw,
+      atlasRect: desc.atlasRect,
+      tint: desc.tint,
+      opacity: desc.opacity,
+      normalStrength: desc.normalStrength ?? 0.75,
+      heightBias: desc.heightBias ?? 0.0,
+      surface: 'wall',
+      wearResistance: 1.0,
+      parallaxDepth: desc.parallaxDepth ?? 0.0,
+      shadowStrength: desc.shadowStrength,
+      maxDistance: desc.maxDistance,
+    });
   }
 
   /**

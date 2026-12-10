@@ -85,7 +85,9 @@ function applyDecalParallaxUv(
   uNorm: any,
   vNorm: any,
   parallaxDepth: any,
+  tBounds: any,
   tXform: any,
+  isWallMode: any,
   tUvRect: any,
   atlasDdx: any,
   atlasDdy: any,
@@ -106,7 +108,7 @@ function applyDecalParallaxUv(
       tUvRect.x.add(clamp(uNorm, float(0.002), float(0.998)).mul(tUvRect.z)),
       tUvRect.y.add(clamp(vNorm, float(0.002), float(0.998)).mul(tUvRect.w)),
     );
-    // Gate parallax depth by initial decal opacity so outer silhouette borders stay razor-crisp on asphalt
+    // Gate parallax depth by initial decal opacity so outer silhouette borders stay razor-crisp
     const startAlpha = res.albedoAtlasNode.sample(startAtlasUv).grad(atlasDdx, atlasDdy).a;
     const effDepth = rawDepth.mul(smoothstep(float(0.08), float(0.45), startAlpha));
 
@@ -114,14 +116,17 @@ function applyDecalParallaxUv(
       const cosY = tXform.z;
       const sinY = tXform.w;
       // Project surface->camera view vector into decal local tangent basis:
-      // T (+U) = (cosY, 0, -sinY), B (+V) = (sinY, 0, cosY), N = wNorm
+      // Ground: T (+U) = (cosY, 0, -sinY), B (+V) = (sinY, 0, cosY)
+      // Wall:   T (+U) = (cosY, 0, -sinY), B (+V) = (0, 1, 0)
       const vLocX = viewDirWorld.x.mul(cosY).sub(viewDirWorld.z.mul(sinY));
-      const vLocZ = viewDirWorld.x.mul(sinY).add(viewDirWorld.z.mul(cosY));
-      const vLocY = max(dot(viewDirWorld, wNorm), float(0.24));
+      const vLocZGround = viewDirWorld.x.mul(sinY).add(viewDirWorld.z.mul(cosY));
+      const vLocV = select(isWallMode, viewDirWorld.y, vLocZGround);
+      const invSpanV = select(isWallMode, tBounds.w.mul(0.5), tXform.y.mul(0.5));
+      const vLocN = max(dot(viewDirWorld, wNorm), float(0.24));
 
-      // Ray marches along -V into recessed decal depth; invWidth = tXform.x * 0.5, invLength = tXform.y * 0.5
-      const duTotal = vLocX.div(vLocY).negate().mul(effDepth).mul(tXform.x.mul(0.5));
-      const dvTotal = vLocZ.div(vLocY).negate().mul(effDepth).mul(tXform.y.mul(0.5));
+      // Ray marches along -V into recessed decal depth
+      const duTotal = vLocX.div(vLocN).negate().mul(effDepth).mul(tXform.x.mul(0.5));
+      const dvTotal = vLocV.div(vLocN).negate().mul(effDepth).mul(invSpanV);
 
       const stepsF = float(6.0);
       const layerStep = float(1.0).div(stepsF);
@@ -201,8 +206,8 @@ export function evaluateProjectedDecals(
   const surfResult = Fn(() => {
     const wp = positionWorld;
     const wNorm = normalWorldGeometry;
-    const dpdx = dFdx(wp.xz).toVar();
-    const dpdy = dFdy(wp.xz).toVar();
+    const dpdx = dFdx(wp).toVar();
+    const dpdy = dFdy(wp).toVar();
 
     const outAlbedo = vec3(baseSlab.albedo).toVar();
     const outRough = float(baseSlab.roughness).toVar();
@@ -279,13 +284,13 @@ export function evaluateProjectedDecals(
             const lx = dx.mul(cosY).sub(dz.mul(sinY));
             const lz = dx.mul(sinY).add(dz.mul(cosY));
             const uNorm = lx.mul(tXform.x).mul(0.5).add(0.5);
-            const vNorm = lz.mul(tXform.y).mul(0.5).add(0.5);
+            const zNorm = lz.mul(tXform.y).mul(0.5).add(0.5);
 
             const inBox = uNorm
               .greaterThan(float(0.0))
               .and(uNorm.lessThan(float(1.0)))
-              .and(vNorm.greaterThan(float(0.0)))
-              .and(vNorm.lessThan(float(1.0)));
+              .and(zNorm.greaterThan(float(0.0)))
+              .and(zNorm.lessThan(float(1.0)));
 
             If(inBox, () => {
               const tUvRect = textureLoad(res.dataTexture, ivec2(colBase.add(int(2)), row));
@@ -293,23 +298,43 @@ export function evaluateProjectedDecals(
               const tPbr = textureLoad(res.dataTexture, ivec2(colBase.add(int(4)), row));
               const tRelief = textureLoad(res.dataTexture, ivec2(colBase.add(int(5)), row));
 
+              const isWallMode = tPbr.z.greaterThan(float(0.5)).and(tPbr.z.lessThan(float(1.5)));
+              const wallFacing = smoothstep(
+                float(0.28),
+                float(0.68),
+                wNorm.x.mul(sinY).add(wNorm.z.mul(cosY)),
+              );
               const surfMask = float(1.0).toVar();
               If(tPbr.z.lessThan(0.5), () => {
                 surfMask.assign(isGroundFace);
-              }).ElseIf(tPbr.z.lessThan(1.5), () => {
-                surfMask.assign(isWallFace);
+              }).ElseIf(isWallMode, () => {
+                surfMask.assign(isWallFace.mul(wallFacing));
               });
 
-              const vFade = float(1.0).sub(smoothstep(float(0.65), float(1.0), vNormDist));
+              const vNormWall = wp.y.sub(tBounds.y).mul(tBounds.w).mul(0.5).add(0.5);
+              const vNorm = select(isWallMode, vNormWall, zNorm);
+              const wallDepthNorm = abs(lz).mul(tXform.y);
+              const vFade = select(
+                isWallMode,
+                float(1.0).sub(smoothstep(float(0.60), float(1.0), wallDepthNorm)),
+                float(1.0).sub(smoothstep(float(0.65), float(1.0), vNormDist)),
+              );
 
-              const dLxDx = dpdx.x.mul(cosY).sub(dpdx.y.mul(sinY));
-              const dLzDx = dpdx.x.mul(sinY).add(dpdx.y.mul(cosY));
-              const dLxDy = dpdy.x.mul(cosY).sub(dpdy.y.mul(sinY));
-              const dLzDy = dpdy.x.mul(sinY).add(dpdy.y.mul(cosY));
+              const dLxDx = dpdx.x.mul(cosY).sub(dpdx.z.mul(sinY));
+              const dLzDx = dpdx.x.mul(sinY).add(dpdx.z.mul(cosY));
+              const dLxDy = dpdy.x.mul(cosY).sub(dpdy.z.mul(sinY));
+              const dLzDy = dpdy.x.mul(sinY).add(dpdy.z.mul(cosY));
               const scaleU = tXform.x.mul(0.5).mul(tUvRect.z);
-              const scaleV = tXform.y.mul(0.5).mul(tUvRect.w);
-              const atlasDdx = vec2(dLxDx.mul(scaleU), dLzDx.mul(scaleV));
-              const atlasDdy = vec2(dLxDy.mul(scaleU), dLzDy.mul(scaleV));
+              const scaleVGround = tXform.y.mul(0.5).mul(tUvRect.w);
+              const scaleVWall = tBounds.w.mul(0.5).mul(tUvRect.w);
+              const atlasDdx = vec2(
+                dLxDx.mul(scaleU),
+                select(isWallMode, dpdx.y.mul(scaleVWall), dLzDx.mul(scaleVGround)),
+              );
+              const atlasDdy = vec2(
+                dLxDy.mul(scaleU),
+                select(isWallMode, dpdy.y.mul(scaleVWall), dLzDy.mul(scaleVGround)),
+              );
 
               // Per-decal + global distance fade & early-out before any atlas texture fetches!
               const perMax = tRelief.w;
@@ -330,7 +355,9 @@ export function evaluateProjectedDecals(
                   uNorm,
                   vNorm,
                   tRelief.x,
+                  tBounds,
                   tXform,
+                  isWallMode,
                   tUvRect,
                   atlasDdx,
                   atlasDdy,
@@ -407,12 +434,14 @@ export function evaluateProjectedDecals(
                     const sunShadow = float(1.0).toVar();
                     if (params.uSunDir) {
                       const sunN: any = normalize(params.uSunDir);
-                      const sunUp = max(sunN.y, float(0.22));
+                      const sunNProj = max(select(isWallMode, dot(sunN, wNorm), sunN.y), float(0.22));
                       const sLocX = sunN.x.mul(cosY).sub(sunN.z.mul(sinY));
-                      const sLocZ = sunN.x.mul(sinY).add(sunN.z.mul(cosY));
+                      const sLocZGround = sunN.x.mul(sinY).add(sunN.z.mul(cosY));
+                      const sLocV = select(isWallMode, sunN.y, sLocZGround);
+                      const invSpanV = select(isWallMode, tBounds.w.mul(0.5), tXform.y.mul(0.5));
                       const rayD = max(tRelief.x, float(0.018));
-                      const duSun = sLocX.div(sunUp).mul(rayD).mul(tXform.x.mul(0.5));
-                      const dvSun = sLocZ.div(sunUp).mul(rayD).mul(tXform.y.mul(0.5));
+                      const duSun = sLocX.div(sunNProj).mul(rayD).mul(tXform.x.mul(0.5));
+                      const dvSun = sLocV.div(sunNProj).mul(rayD).mul(invSpanV);
 
                       const uvS1 = vec2(
                         tUvRect.x.add(clamp(pomU.add(duSun.mul(0.45)), float(0.002), float(0.998)).mul(tUvRect.z)),
@@ -513,8 +542,8 @@ export function evaluateDecalNormalView(
   return Fn(() => {
     const wp = positionWorld;
     const wNorm = normalWorldGeometry;
-    const dpdx = dFdx(wp.xz).toVar();
-    const dpdy = dFdy(wp.xz).toVar();
+    const dpdx = dFdx(wp).toVar();
+    const dpdy = dFdy(wp).toVar();
 
     const outNormal = vec3(baseNormalView).toVar();
 
@@ -591,13 +620,13 @@ export function evaluateDecalNormalView(
             const lx = dx.mul(cosY).sub(dz.mul(sinY));
             const lz = dx.mul(sinY).add(dz.mul(cosY));
             const uNorm = lx.mul(tXform.x).mul(0.5).add(0.5);
-            const vNorm = lz.mul(tXform.y).mul(0.5).add(0.5);
+            const zNorm = lz.mul(tXform.y).mul(0.5).add(0.5);
 
             const inBox = uNorm
               .greaterThan(float(0.0))
               .and(uNorm.lessThan(float(1.0)))
-              .and(vNorm.greaterThan(float(0.0)))
-              .and(vNorm.lessThan(float(1.0)));
+              .and(zNorm.greaterThan(float(0.0)))
+              .and(zNorm.lessThan(float(1.0)));
 
             If(inBox, () => {
               const tPbr = textureLoad(res.dataTexture, ivec2(colBase.add(int(4)), row));
@@ -607,28 +636,51 @@ export function evaluateDecalNormalView(
                 const tTint = textureLoad(res.dataTexture, ivec2(colBase.add(int(3)), row));
                 const tRelief = textureLoad(res.dataTexture, ivec2(colBase.add(int(5)), row));
 
+                const isWallMode = tPbr.z.greaterThan(float(0.5)).and(tPbr.z.lessThan(float(1.5)));
+                const wallFacing = smoothstep(
+                  float(0.28),
+                  float(0.68),
+                  wNorm.x.mul(sinY).add(wNorm.z.mul(cosY)),
+                );
                 const surfMask = float(1.0).toVar();
                 If(tPbr.z.lessThan(0.5), () => {
                   surfMask.assign(isGroundFace);
-                }).ElseIf(tPbr.z.lessThan(1.5), () => {
-                  surfMask.assign(isWallFace);
+                }).ElseIf(isWallMode, () => {
+                  surfMask.assign(isWallFace.mul(wallFacing));
                 });
-                const vFade = float(1.0).sub(smoothstep(float(0.65), float(1.0), vNormDist));
 
-                const dLxDx = dpdx.x.mul(cosY).sub(dpdx.y.mul(sinY));
-                const dLzDx = dpdx.x.mul(sinY).add(dpdx.y.mul(cosY));
-                const dLxDy = dpdy.x.mul(cosY).sub(dpdy.y.mul(sinY));
-                const dLzDy = dpdy.x.mul(sinY).add(dpdy.y.mul(cosY));
+                const vNormWall = wp.y.sub(tBounds.y).mul(tBounds.w).mul(0.5).add(0.5);
+                const vNorm = select(isWallMode, vNormWall, zNorm);
+                const wallDepthNorm = abs(lz).mul(tXform.y);
+                const vFade = select(
+                  isWallMode,
+                  float(1.0).sub(smoothstep(float(0.60), float(1.0), wallDepthNorm)),
+                  float(1.0).sub(smoothstep(float(0.65), float(1.0), vNormDist)),
+                );
+
+                const dLxDx = dpdx.x.mul(cosY).sub(dpdx.z.mul(sinY));
+                const dLzDx = dpdx.x.mul(sinY).add(dpdx.z.mul(cosY));
+                const dLxDy = dpdy.x.mul(cosY).sub(dpdy.z.mul(sinY));
+                const dLzDy = dpdy.x.mul(sinY).add(dpdy.z.mul(cosY));
                 const scaleU = tXform.x.mul(0.5).mul(tUvRect.z);
-                const scaleV = tXform.y.mul(0.5).mul(tUvRect.w);
-                const atlasDdx = vec2(dLxDx.mul(scaleU), dLzDx.mul(scaleV));
-                const atlasDdy = vec2(dLxDy.mul(scaleU), dLzDy.mul(scaleV));
+                const scaleVGround = tXform.y.mul(0.5).mul(tUvRect.w);
+                const scaleVWall = tBounds.w.mul(0.5).mul(tUvRect.w);
+                const atlasDdx = vec2(
+                  dLxDx.mul(scaleU),
+                  select(isWallMode, dpdx.y.mul(scaleVWall), dLzDx.mul(scaleVGround)),
+                );
+                const atlasDdy = vec2(
+                  dLxDy.mul(scaleU),
+                  select(isWallMode, dpdy.y.mul(scaleVWall), dLzDy.mul(scaleVGround)),
+                );
 
                 const { pomU, pomV } = applyDecalParallaxUv(
                   uNorm,
                   vNorm,
                   tRelief.x,
+                  tBounds,
                   tXform,
+                  isWallMode,
                   tUvRect,
                   atlasDdx,
                   atlasDdy,
@@ -673,11 +725,17 @@ export function evaluateDecalNormalView(
                     .grad(atlasDdx, atlasDdy)
                     .xyz.mul(2.0)
                     .sub(1.0);
-                  const worldPerturb = vec3(
+                  const groundPerturb = vec3(
                     nRaw.x.mul(cosY).add(nRaw.y.mul(sinY)),
                     float(0.0),
                     nRaw.x.mul(sinY).negate().add(nRaw.y.mul(cosY)),
-                  ).mul(nStr);
+                  );
+                  const wallPerturb = vec3(
+                    nRaw.x.mul(cosY),
+                    nRaw.y,
+                    nRaw.x.mul(sinY).negate(),
+                  );
+                  const worldPerturb = select(isWallMode, wallPerturb, groundPerturb).mul(nStr);
                   // Preserve true steep bevel angles by weighting wNorm by nRaw.z!
                   const decalWorldN = normalize(wNorm.mul(max(nRaw.z, float(0.08))).add(worldPerturb));
                   const decalViewN = normalize(cameraViewMatrix.mul(vec4(decalWorldN, 0.0)).xyz);
