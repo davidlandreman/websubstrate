@@ -1061,40 +1061,135 @@ async function initDemo(): Promise<void> {
   roadMesh.receiveShadow = true;
   scene.add(roadMesh);
 
-  // 3. Curved raised concrete sidewalks flanking both sides of the road
+  // 3. Swept curved concrete sidewalks with rolled street-side curbs, 1.5% drainage pitch,
+  //    true perpendicular cross-sections, arc-length meter UVs & opt-in WebSubstrate sidewalkJoints!
   const sidewalkPbr = createStreamablePbrSurface(texSidewalk, {
-    tint: '#ebe8e0',
-    normalScale: 1.5,
-    bumpScale: 0.8,
-    roughnessRange: [0.68, 0.94],
+    tint: '#e4e2dc',
+    normalScale: 1.15,
+    bumpScale: 0.45,
+    roughnessRange: [0.64, 0.92],
     metalness: 0.01,
-    cavityRange: [0.80, 1.10],
+    cavityRange: [0.84, 1.08],
+    uvScale: [1 / 2.6, 1 / 2.6],
   });
   substrate.enhanceMaterial(sidewalkPbr.material, {
     preset: 'concrete_sidewalk',
     heightNode: sidewalkPbr.heightNode,
+    sidewalkJoints: {
+      slabLengthMeters: 1.65,
+      curbWidthMeters: 0.24,
+      sidewalkWidthMeters: 3.28,
+      jointWidthMeters: 0.018,
+      curbSeamWidthMeters: 0.028,
+      slabVariation: 0.58,
+      broomFinishStrength: 0.48,
+      edgeWear: 0.65,
+      bevelNormalStrength: 1.0,
+    },
   });
+
+  // Cross-section profile from street gutter toe (d = -0.02) over rolled curb nose (uM = 0)
+  // across the 1.5% pitched concrete walkway out to the buried grass-side edge (d = 3.40).
+  const swProfile: readonly [number, number, number][] = [
+    [-0.02, 0.0, -0.22], // Gutter toe tucked beneath asphalt (y = 0.05)
+    [0.0, 0.055, -0.165], // Asphalt-to-curb contact line
+    [0.045, 0.145, -0.065], // Battered/sloped street-side curb face
+    [0.085, 0.198, -0.018], // Rolled curb shoulder bend
+    [0.125, 0.214, 0.018], // Curb nose top
+    [0.24, 0.218, 0.12], // Mid curb beam
+    [0.36, 0.221, 0.24], // Curb-to-walkway longitudinal expansion strip
+    [0.72, 0.227, 0.6],
+    [1.12, 0.233, 1.0],
+    [1.56, 0.24, 1.44],
+    [2.02, 0.247, 1.9],
+    [2.48, 0.254, 2.36],
+    [2.94, 0.26, 2.82],
+    [3.37, 0.266, 3.25], // Outer grass-side top lip (crisp walkway normal!)
+    [3.4, 0.245, 3.28], // Subtle 2 cm outer concrete bevel
+    [3.4, -0.1, 3.28], // Outer vertical anchor tucked below meadow (-0.09)
+  ];
+
   const sidewalks: THREE.Mesh[] = [];
-  for (const side of [-1, 1]) {
-    const swGeo = new THREE.BoxGeometry(3.4, 0.22, 46, 12, 1, 96);
-    const pAttr = swGeo.getAttribute('position') as THREE.BufferAttribute;
-    const nAttr = swGeo.getAttribute('normal') as THREE.BufferAttribute;
-    const uvAttr = swGeo.getAttribute('uv') as THREE.BufferAttribute;
-    const swTileM = 2.6;
-    for (let k = 0; k < pAttr.count; k++) {
-      const lx = pAttr.getX(k);
-      const ly = pAttr.getY(k);
-      const z = pAttr.getZ(k);
+  const swSegsL = 120;
+  const profN = swProfile.length;
+  for (const side of [-1, 1] as const) {
+    const pos: number[] = [];
+    const uvs: number[] = [];
+    const idx: number[] = [];
+    let arcS = 0;
+    let prevX = 0;
+    let prevZ = 0;
+
+    for (let i = 0; i <= swSegsL; i++) {
+      const t = i / swSegsL;
+      const z = -23 + 46 * t;
       const cx = Math.sin(z * 0.1) * 2.2;
-      pAttr.setX(k, lx + cx + side * (roadWidth * 0.5 + 1.7));
-      pAttr.setY(k, ly + 0.11);
-      if (Math.abs(nAttr.getY(k)) > 0.5) {
-        uvAttr.setXY(k, lx / swTileM, z / swTileM);
-      } else {
-        uvAttr.setXY(k, z / swTileM, ly / swTileM);
+      const dxdz = Math.cos(z * 0.1) * 0.22;
+      const invLen = 1 / Math.hypot(dxdz, 1);
+      const rx = invLen;
+      const rz = -dxdz * invLen;
+
+      // Track true cumulative arc length along the sidewalk mid-strip so transverse joints
+      // stay uniformly spaced and strictly perpendicular to the road curve!
+      const refLat = side * (roadWidth * 0.5 + 1.5);
+      const refX = cx + rx * refLat;
+      const refZ = z + rz * refLat;
+      if (i > 0) {
+        arcS += Math.hypot(refX - prevX, refZ - prevZ);
+      }
+      prevX = refX;
+      prevZ = refZ;
+
+      for (let j = 0; j < profN; j++) {
+        const [d, y, uM] = swProfile[j];
+        const lat = side * (roadWidth * 0.5 + d);
+        pos.push(cx + rx * lat, y, z + rz * lat);
+        uvs.push(uM, arcS);
       }
     }
-    uvAttr.needsUpdate = true;
+
+    for (let i = 0; i < swSegsL; i++) {
+      for (let j = 0; j < profN - 1; j++) {
+        const a = i * profN + j;
+        const b = a + 1;
+        const c = a + profN;
+        const d = c + 1;
+        if (side > 0) {
+          idx.push(a, c, b, b, c, d);
+        } else {
+          idx.push(a, b, c, b, d, c);
+        }
+      }
+    }
+
+    // Close front & back diorama cross-section end caps cleanly
+    const appendEndCap = (ringIdx: number, flipNormal: boolean) => {
+      const base = pos.length / 3;
+      const ringStart = ringIdx * profN;
+      // Add duplicated cap vertices (sharp end-cap normals) + bottom baseline vertex
+      const firstP = ringStart;
+      pos.push(pos[firstP * 3], -0.1, pos[firstP * 3 + 2]);
+      uvs.push(0, 0);
+      for (let j = 0; j < profN; j++) {
+        const src = ringStart + j;
+        pos.push(pos[src * 3], pos[src * 3 + 1], pos[src * 3 + 2]);
+        uvs.push(swProfile[j][0], pos[src * 3 + 1]);
+      }
+      for (let j = 0; j < profN - 1; j++) {
+        const p0 = base;
+        const p1 = base + 1 + j;
+        const p2 = base + 1 + j + 1;
+        if (flipNormal) idx.push(p0, p2, p1);
+        else idx.push(p0, p1, p2);
+      }
+    };
+    appendEndCap(0, side < 0);
+    appendEndCap(swSegsL, side > 0);
+
+    const swGeo = new THREE.BufferGeometry();
+    swGeo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    swGeo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    swGeo.setIndex(idx);
     swGeo.computeVertexNormals();
     const sw = new THREE.Mesh(swGeo, sidewalkPbr.material);
     sw.castShadow = true;
@@ -1103,9 +1198,31 @@ async function initDemo(): Promise<void> {
     sidewalks.push(sw);
   }
 
-  const porchApronGeo = applyMeterBoxUVs(new THREE.BoxGeometry(2.6, 0.22, 6.8, 12, 1, 24), 2.6);
-  const porchApron = new THREE.Mesh(porchApronGeo, sidewalkPbr.material);
-  porchApron.position.set(7.25, 0.109, -1.0);
+  // Storefront concrete apron matching the poured sidewalk concrete (without a street curb beam)
+  const porchPbr = createStreamablePbrSurface(texSidewalk, {
+    tint: '#e4e2dc',
+    normalScale: 1.15,
+    bumpScale: 0.45,
+    roughnessRange: [0.64, 0.92],
+    metalness: 0.01,
+    cavityRange: [0.84, 1.08],
+    uvScale: [1 / 2.6, 1 / 2.6],
+  });
+  substrate.enhanceMaterial(porchPbr.material, {
+    preset: 'concrete_sidewalk',
+    heightNode: porchPbr.heightNode,
+    sidewalkJoints: {
+      slabLengthMeters: 1.65,
+      curbWidthMeters: 0,
+      sidewalkWidthMeters: 2.6,
+      slabVariation: 0.45,
+      broomFinishStrength: 0.4,
+      edgeWear: 0.25,
+    },
+  });
+  const porchApronGeo = applyMeterBoxUVs(new THREE.BoxGeometry(2.6, 0.26, 6.8, 12, 1, 24), 1.0);
+  const porchApron = new THREE.Mesh(porchApronGeo, porchPbr.material);
+  porchApron.position.set(7.25, 0.128, -1.0);
   porchApron.castShadow = true;
   porchApron.receiveShadow = true;
   scene.add(porchApron);

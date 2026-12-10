@@ -46,6 +46,11 @@ import {
   evaluateRoadWear,
   evaluateRoadWearNormalView,
 } from './modifiers/roadWear';
+import {
+  evaluateSidewalkJoints,
+  evaluateSidewalkJointsNormalView,
+  type SidewalkJointOptions,
+} from './modifiers/sidewalk';
 import { SNOW_EDGE_WEIGHT_ATTR, SNOW_MOUND_GRAD_ATTR } from './geometry/snowMound';
 import {
   evaluateSnowAccumulation,
@@ -135,6 +140,12 @@ export interface SubstrateMaterialProfile {
   readonly snowHeightInfluence?: number;
   /** Whether this material receives world-space projected PBR decals (defaults to `true` on ground/walls, `false` on cars/props). */
   readonly receiveDecals?: boolean;
+  /**
+   * Opt-in curve-parameterized concrete sidewalk control joints, longitudinal curb expansion
+   * strip, troweled borders, lateral broom finish & per-slab variation (uses mesh UVs in meters).
+   * Off by default so it never clashes with baked tile textures; pass `{}` for realistic defaults.
+   */
+  readonly sidewalkJoints?: SidewalkJointOptions;
 }
 
 export interface SubstrateWeatherState {
@@ -236,6 +247,7 @@ interface ResolvedMaterialProfile {
   readonly snowHeightInfluence: number;
   readonly receiveDecals: boolean;
   readonly heightNode?: any;
+  readonly sidewalkJoints?: SidewalkJointOptions;
 }
 
 const PRESET_DEFAULTS: Readonly<Record<SubstrateSurfacePreset, ResolvedMaterialProfile>> = {
@@ -390,6 +402,7 @@ export function resolveSubstrateProfile(profile: SubstrateMaterialProfile = {}):
     snowHeightInfluence: profile.snowHeightInfluence ?? base.snowHeightInfluence,
     receiveDecals: profile.receiveDecals ?? base.receiveDecals,
     heightNode: profile.heightNode,
+    sidewalkJoints: profile.sidewalkJoints,
   };
 }
 
@@ -776,11 +789,27 @@ export class SubstrateSystem {
         emissive: vec3(0.0),
       };
 
+      // Stage A0: Opt-in curve-parameterized concrete sidewalk slabs, control joints & curb expansion strip
+      const sidewalkEval = p.sidewalkJoints
+        ? evaluateSidewalkJoints(
+            baseSlab,
+            {
+              uEnabled: this.uEnabled,
+              uRoadWear: this.uRoadWear,
+              uSunDir: this.uSunDir,
+              uSunIntensity: this.uSunIntensity,
+              uNormalLodMax: this.uDecalNormalMax,
+              options: p.sidewalkJoints,
+            },
+            { skipNormal: true },
+          )
+        : { slab: baseSlab, jointMask: float(0.0) };
+
       // Stage A: Road Variability & Wear (aggregate patching, tire tracks, tar cracks)
       const wearEval =
         p.roadWearWeight > 0
           ? evaluateRoadWear(
-              baseSlab,
+              sidewalkEval.slab,
               {
                 uRoadWear: this.uRoadWear,
                 uEnabled: this.uEnabled,
@@ -789,7 +818,7 @@ export class SubstrateSystem {
               },
               { skipNormal: true },
             )
-          : { slab: baseSlab, wearMask: float(0.0) };
+          : { slab: sidewalkEval.slab, wearMask: float(0.0) };
 
       // Stage A2: Projected PBR Decals (O(1) 64×64 spatial grid + POM relief + distance LODs!)
       const decalEval = evaluateProjectedDecals(
@@ -899,6 +928,14 @@ export class SubstrateSystem {
     // Pass 2 (NORMAL): Clean normal-only chain with distance LODs & zero Pass-1 albedo/decal-surface leakage!
     const normalChain = Fn(() => {
       let nView: any = prevNormalNode ? normalize(vec3(prevNormalNode)) : materialNormal;
+      if (p.sidewalkJoints) {
+        nView = evaluateSidewalkJointsNormalView(nView, {
+          uEnabled: this.uEnabled,
+          uRoadWear: this.uRoadWear,
+          uNormalLodMax: this.uDecalNormalMax,
+          options: p.sidewalkJoints,
+        });
+      }
       if (p.roadWearWeight > 0) {
         nView = evaluateRoadWearNormalView(nView, {
           uRoadWear: this.uRoadWear,

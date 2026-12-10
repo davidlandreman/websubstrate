@@ -80,6 +80,14 @@ export {
 } from './modifiers/roadWear';
 
 export {
+  evaluateSidewalkJoints,
+  evaluateSidewalkJointsNormalView,
+  type SidewalkJointEvaluation,
+  type SidewalkJointOptions,
+  type SidewalkJointParams,
+} from './modifiers/sidewalk';
+
+export {
   evaluateWetnessAndPuddles,
   type WetnessEvaluation,
   type WetnessParams,

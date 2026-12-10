@@ -139,6 +139,17 @@ describe('WebSubstrate Core & Surface Fields', () => {
         .allowSnowDisplacement,
     ).toBe(false);
 
+    // Opt-in sidewalkJoints modifier compiles cleanly without affecting default presets
+    expect(resolveSubstrateProfile({ preset: 'concrete_sidewalk' }).sidewalkJoints).toBeUndefined();
+    const swJointMat = new MeshStandardNodeMaterial({ color: '#d8d6d0', roughness: 0.8 });
+    substrate.enhanceMaterial(swJointMat, {
+      preset: 'concrete_sidewalk',
+      sidewalkJoints: { slabLengthMeters: 1.55, curbWidthMeters: 0.22 },
+    });
+    expect(swJointMat.colorNode).not.toBeNull();
+    expect(swJointMat.normalNode).not.toBeNull();
+    swJointMat.dispose();
+
     const carMat = new MeshStandardNodeMaterial({ color: '#b83b32', roughness: 0.3 });
     substrate.enhanceMaterial(carMat, { preset: 'vehicle_body', useEdgeTaper: true });
     expect(carMat.positionNode).not.toBeNull();
