@@ -10,10 +10,12 @@ import {
   mix,
   normalView,
   normalize,
+  positionLocal,
   positionViewDirection,
   pow,
   smoothstep,
   sqrt,
+  texture,
   uniform,
   uv,
   vec2,
@@ -21,6 +23,7 @@ import {
   vec4,
 } from 'three/tsl';
 import { substrateValueNoise } from '../core/noise';
+import { STRAND_GUIDE_ATTR } from './strandHair';
 
 export interface SubstrateHairParams {
   /** Base melanin hair color (e.g. `#261a12`, `#8c5f32`, `#c9a25e`, `#161618`). */
@@ -41,6 +44,8 @@ export interface SubstrateHairParams {
   readonly useStrandVertexColor?: boolean;
   /** World-space key light direction for anisotropic Marschner-style dual-lobe highlight. */
   readonly keyLightDir?: readonly [number, number, number];
+  /** Enable real-time GPU guide-strand physics displacement via `aHairGuide` + HalfFloat DataTexture (default `false`). */
+  readonly enableGuidePhysics?: boolean;
 }
 
 export interface SubstrateHairMaterialHandle {
@@ -57,6 +62,7 @@ export interface SubstrateHairMaterialHandle {
   };
   setParams(patch: Partial<SubstrateHairParams>): void;
   setKeyLightDirection(dir: THREE.Vector3): void;
+  setGuideDisplacementTexture(tex: THREE.DataTexture | null, pointCount: number, guideCount: number): void;
   dispose(): void;
 }
 
@@ -154,6 +160,28 @@ export function createSubstrateHairMaterial(
     side: THREE.DoubleSide,
   });
 
+  const defaultGuideTex = new THREE.DataTexture(new Uint16Array(4), 1, 1, THREE.RGBAFormat, THREE.HalfFloatType);
+  defaultGuideTex.minFilter = THREE.LinearFilter;
+  defaultGuideTex.magFilter = THREE.LinearFilter;
+  defaultGuideTex.generateMipmaps = false;
+  defaultGuideTex.needsUpdate = true;
+
+  const uGuidePointCount = uniform(13.0);
+  const uGuideCount = uniform(1.0);
+  const uGuidePhysicsActive = uniform(0.0);
+  let guideTexNode: any = null;
+
+  if (options.enableGuidePhysics === true) {
+    const aGuide: any = attribute(STRAND_GUIDE_ATTR, 'vec2');
+    const gT: any = clamp(aGuide.y, 0.0, 1.0);
+    const invPts: any = float(1.0).div(max(uGuidePointCount, float(2.0)));
+    const uC: any = gT.mul(uGuidePointCount.sub(1.0)).add(0.5).mul(invPts);
+    const vC: any = aGuide.x.add(0.5).div(max(uGuideCount, float(1.0)));
+    guideTexNode = texture(defaultGuideTex, vec2(uC, vC));
+    const disp: any = guideTexNode.level(0).xyz.mul(uGuidePhysicsActive);
+    material.positionNode = positionLocal.add(disp);
+  }
+
   material.colorNode = vec4(finalAlbedo, float(1.0));
   material.roughnessNode = clamp(uRoughness.add(0.32).sub(fiberStripe.mul(0.08)), 0.48, 0.94);
   material.metalnessNode = float(0.0);
@@ -197,7 +225,16 @@ export function createSubstrateHairMaterial(
         uKeyLightDir.value.copy(dir).normalize();
       }
     },
+    setGuideDisplacementTexture(tex: THREE.DataTexture | null, pointCount: number, guideCount: number) {
+      if (guideTexNode) {
+        guideTexNode.value = tex ?? defaultGuideTex;
+      }
+      uGuidePointCount.value = Math.max(2, pointCount);
+      uGuideCount.value = Math.max(1, guideCount);
+      uGuidePhysicsActive.value = tex && guideCount > 0 ? 1.0 : 0.0;
+    },
     dispose() {
+      defaultGuideTex.dispose();
       material.dispose();
     },
   };

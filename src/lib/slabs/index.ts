@@ -28,6 +28,7 @@ export {
 
 export {
   STRAND_AO_ATTR,
+  STRAND_GUIDE_ATTR,
   STRAND_PARAMS_ATTR,
   STRAND_TANGENT_ATTR,
   createSubstrateStrandHairMaterial,

@@ -26,8 +26,10 @@ import {
   property,
   smoothstep,
   sqrt,
+  texture,
   uniform,
   varying,
+  vec2,
   vec3,
   vec4,
   cameraPosition,
@@ -39,6 +41,8 @@ export const STRAND_TANGENT_ATTR = 'aStrandTangent';
 export const STRAND_PARAMS_ATTR = 'aStrandParams';
 /** Vertex attribute (`vec3`): `[depthAO (0..1), clumpShade (0.7..1.2), strandThicknessMult]`. */
 export const STRAND_AO_ATTR = 'aStrandAO';
+/** Vertex attribute (`vec2`): `[guideIndex, guideNodeT (0..1)]` for real-time GPU guide-strand physics! */
+export const STRAND_GUIDE_ATTR = 'aHairGuide';
 
 export interface SubstrateStrandHairParams {
   /** Primary hair pigment color (e.g. `#261a12`, `#c29e68`, `#161414`, `#8e3b24`). */
@@ -65,6 +69,8 @@ export interface SubstrateStrandHairParams {
   readonly cuticleTilt?: number;
   /** Enable single-pass exact log-transmittance Weighted Blended OIT (default `false`). */
   readonly enableWboit?: boolean;
+  /** Enable real-time GPU guide-strand physics displacement via `aHairGuide` + HalfFloat DataTexture (default `false`). */
+  readonly enableGuidePhysics?: boolean;
   /** Photorealistic (0) to Stylized (1) blend (default `0.0`). */
   readonly stylized?: number;
   /** Optional key light direction (retained for backwards API compatibility; Marschner evaluates all scene lights). */
@@ -92,6 +98,8 @@ export interface SubstrateStrandHairMaterialHandle {
   setParams(patch: Partial<SubstrateStrandHairParams>): void;
   setKeyLightDirection(dir: THREE.Vector3): void;
   setFocusDepth(depthMeters: number): void;
+  /** Bind or clear the live HalfFloat RGBA guide-strand displacement texture (`width = pointCount`, `height = guideCount`). */
+  setGuideDisplacementTexture(tex: THREE.DataTexture | null, pointCount: number, guideCount: number): void;
   dispose(): void;
 }
 
@@ -367,6 +375,19 @@ export function createSubstrateStrandHairMaterial(
   ).normalize();
 
   const enableWboit = options.enableWboit === true;
+  const enableGuidePhysics = options.enableGuidePhysics === true;
+
+  // 1x1 zero fallback HalfFloat RGBA texture (core linear-filterable in WebGPU!)
+  const defaultGuideTex = new THREE.DataTexture(new Uint16Array(4), 1, 1, THREE.RGBAFormat, THREE.HalfFloatType);
+  defaultGuideTex.minFilter = THREE.LinearFilter;
+  defaultGuideTex.magFilter = THREE.LinearFilter;
+  defaultGuideTex.generateMipmaps = false;
+  defaultGuideTex.needsUpdate = true;
+
+  const uGuidePointCount = uniform(13.0);
+  const uGuideCount = uniform(1.0);
+  const uGuidePhysicsActive = uniform(0.0);
+  const guideTexNodes: any[] = [];
 
   const uBaseColor: any = uniform(baseCol);
   const uTipColor: any = uniform(tipCol);
@@ -392,14 +413,43 @@ export function createSubstrateStrandHairMaterial(
   const baseRadius = aParams.z;
   const strandSeed = aParams.w;
 
-  // --- VERTEX STAGE: Sub-Pixel Camera-Facing Ribbon Expansion + Coverage Ratio ---
+  // --- VERTEX STAGE: Optional Real-Time XPBD Guide-Strand Displacement + Camera-Facing Ribbon Expansion ---
+  let basePosLocal: any = positionLocal;
+  const rawTanLen: any = max(length(aTangent), float(1e-5));
+  let tanUnit: any = aTangent.div(rawTanLen);
+
+  if (enableGuidePhysics) {
+    const aGuide: any = attribute(STRAND_GUIDE_ATTR, 'vec2');
+    const gIdx: any = aGuide.x;
+    const gT: any = clamp(aGuide.y, 0.0, 1.0);
+    const invPts: any = float(1.0).div(max(uGuidePointCount, float(2.0)));
+    const uC: any = gT.mul(uGuidePointCount.sub(1.0)).add(0.5).mul(invPts);
+    const vC: any = gIdx.add(0.5).div(max(uGuideCount, float(1.0)));
+
+    const uvCenter: any = vec2(uC, vC);
+    const uvPrev: any = vec2(max(invPts.mul(0.5), uC.sub(invPts)), vC);
+    const uvNext: any = vec2(clamp(uC.add(invPts), float(0.0), float(1.0).sub(invPts.mul(0.5))), vC);
+
+    const texC: any = texture(defaultGuideTex, uvCenter);
+    const texP: any = texture(defaultGuideTex, uvPrev);
+    const texN: any = texture(defaultGuideTex, uvNext);
+    guideTexNodes.push(texC, texP, texN);
+
+    const dispC: any = texC.level(0).xyz.mul(uGuidePhysicsActive);
+    const dispP: any = texP.level(0).xyz.mul(uGuidePhysicsActive);
+    const dispN: any = texN.level(0).xyz.mul(uGuidePhysicsActive);
+
+    basePosLocal = positionLocal.add(dispC);
+    // Approximate live rotated strand tangent from guide finite-difference displacement
+    const dDispTan: any = dispN.sub(dispP).mul(uGuidePointCount.mul(0.28));
+    const liveTan: any = tanUnit.add(dDispTan);
+    tanUnit = liveTan.div(max(length(liveTan), float(1e-5)));
+  }
+
   const camLocal: any = modelWorldMatrixInverse.mul(vec4(cameraPosition, 1.0)).xyz;
-  const toCam: any = camLocal.sub(positionLocal);
+  const toCam: any = camLocal.sub(basePosLocal);
   const camDist: any = max(length(toCam), float(0.05));
   const viewLocal: any = toCam.div(camDist);
-
-  const tanLen: any = max(length(aTangent), float(1e-5));
-  const tanUnit: any = aTangent.div(tanLen);
 
   const sideRaw: any = cross(viewLocal, tanUnit);
   const sideLen: any = max(length(sideRaw), float(1e-5));
@@ -415,7 +465,7 @@ export function createSubstrateStrandHairMaterial(
   // Exact physical-to-pixel coverage ratio for sub-pixel anti-aliasing!
   const subPixelCoverage: any = clamp(physicalHalfW.div(max(halfWidth, float(1e-6))), 0.16, 1.0);
 
-  const expandedPosition: any = positionLocal.add(sideLocal.mul(sideSign).mul(halfWidth));
+  const expandedPosition: any = basePosLocal.add(sideLocal.mul(sideSign).mul(halfWidth));
 
   // Pass interpolated cylindrical coordinates, tangent & macro canopy normal to fragment stage
   const rawTanView: any = modelViewMatrix.mul(vec4(tanUnit, 0.0)).xyz;
@@ -575,7 +625,17 @@ export function createSubstrateStrandHairMaterial(
     setFocusDepth(depthMeters: number) {
       uFocusDepth.value = Math.max(0.12, depthMeters);
     },
+    setGuideDisplacementTexture(tex: THREE.DataTexture | null, pointCount: number, guideCount: number) {
+      const target = tex ?? defaultGuideTex;
+      for (const tn of guideTexNodes) {
+        tn.value = target;
+      }
+      uGuidePointCount.value = Math.max(2, pointCount);
+      uGuideCount.value = Math.max(1, guideCount);
+      uGuidePhysicsActive.value = tex && guideCount > 0 ? 1.0 : 0.0;
+    },
     dispose() {
+      defaultGuideTex.dispose();
       material.dispose();
     },
   };
