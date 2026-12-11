@@ -44,3 +44,17 @@ export {
   type SubstrateClothMaterialHandle,
   type SubstrateClothParams,
 } from './cloth';
+
+export {
+  CROWD_PALETTE_BYTES_PER_INSTANCE,
+  CROWD_PALETTE_SLOTS,
+  CROWD_PART_ATTR,
+  copyCrowdInstancePaletteBytes,
+  createCrowdPaletteTexture,
+  createSubstrateCrowdMaterial,
+  encodeCrowdPaletteBytes,
+  setCrowdInstancePalette,
+  type CrowdPaletteTextureData,
+  type SubstrateCrowdMaterialHandle,
+  type SubstrateCrowdMaterialParams,
+} from './crowd';

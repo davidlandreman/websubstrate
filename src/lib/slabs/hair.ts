@@ -6,6 +6,7 @@ import {
   clamp,
   dot,
   float,
+  instanceColor,
   max,
   mix,
   normalView,
@@ -46,6 +47,14 @@ export interface SubstrateHairParams {
   readonly keyLightDir?: readonly [number, number, number];
   /** Enable real-time GPU guide-strand physics displacement via `aHairGuide` + HalfFloat DataTexture (default `false`). */
   readonly enableGuidePhysics?: boolean;
+  /** Optional alpha cutout map for lightweight LOD 1 hair cards / fringe shells. */
+  readonly alphaMap?: THREE.Texture;
+  /** Alpha cutout threshold when `alphaMap` is provided (default `0.45`). */
+  readonly alphaTest?: number;
+  /** Shader complexity tier: `'hero'` (default) or `'near'` (LOD 1). */
+  readonly qualityTier?: 'hero' | 'near';
+  /** Multiply base albedo by Three.js `InstancedMesh` per-instance color (default `false`). */
+  readonly enableInstancing?: boolean;
 }
 
 export interface SubstrateHairMaterialHandle {
@@ -158,7 +167,11 @@ export function createSubstrateHairMaterial(
     roughness: 0.74,
     metalness: 0.0,
     side: THREE.DoubleSide,
+    alphaTest: options.alphaMap ? (options.alphaTest ?? 0.45) : 0,
   });
+  if (options.alphaMap) {
+    material.opacityNode = texture(options.alphaMap, uv()).r;
+  }
 
   const defaultGuideTex = new THREE.DataTexture(new Uint16Array(4), 1, 1, THREE.RGBAFormat, THREE.HalfFloatType);
   defaultGuideTex.minFilter = THREE.LinearFilter;
@@ -182,7 +195,8 @@ export function createSubstrateHairMaterial(
     material.positionNode = positionLocal.add(disp);
   }
 
-  material.colorNode = vec4(finalAlbedo, float(1.0));
+  const instTint: any = options.enableInstancing ? instanceColor : vec3(1.0, 1.0, 1.0);
+  material.colorNode = vec4(finalAlbedo.mul(instTint), float(1.0));
   material.roughnessNode = clamp(uRoughness.add(0.32).sub(fiberStripe.mul(0.08)), 0.48, 0.94);
   material.metalnessNode = float(0.0);
   material.specularIntensityNode = float(0.14);

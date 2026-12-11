@@ -12,6 +12,7 @@ import {
   diffuseColor,
   dot,
   float,
+  instanceColor,
   max,
   mix,
   normalView,
@@ -130,6 +131,10 @@ export interface SubstrateSkinParams {
    * (e.g., `weblumen`'s `ScreenSpaceSSSPipeline`), so Separable SSSSS blurs diffuse lighting ONLY!
    */
   readonly enableSssMrtOutput?: boolean;
+  /** Shader complexity tier: `'hero'` (LOD 0 full 4K/pores/SSSSS) or `'near'` (LOD 1 lightweight). */
+  readonly qualityTier?: 'hero' | 'near';
+  /** Multiply base albedo by Three.js `InstancedMesh` per-instance color (default `false`). */
+  readonly enableInstancing?: boolean;
   /** Primary key light world-space direction (kept for API compatibility). */
   readonly keyLightDir?: readonly [number, number, number];
 }
@@ -284,6 +289,7 @@ class SubstrateSkinNodeMaterial extends MeshPhysicalNodeMaterial {
 export function createSubstrateSkinMaterial(
   options: SubstrateSkinParams = {},
 ): SubstrateSkinMaterialHandle {
+  const isNearTier = options.qualityTier === 'near';
   const baseCol = new THREE.Color(options.baseColor ?? '#d69d7c');
   const sssCol = new THREE.Color(options.subsurfaceColor ?? '#c83622');
   const defaultLip = baseCol.clone().lerp(new THREE.Color('#a84b4f'), 0.52);
@@ -309,6 +315,80 @@ export function createSubstrateSkinMaterial(
   const uKeyLightDir = uniform(keyDir);
 
   const uvCoord = uv();
+  const vtxTint: any = options.useVertexColor
+    ? attribute('color', 'vec3')
+    : vec3(1.0, 1.0, 1.0);
+  const instTint: any = options.enableInstancing ? instanceColor : vec3(1.0, 1.0, 1.0);
+
+  // Fast LOD 1 (`'near'`) shader path: skips 4K wrinkle, 3 pore tiles, face mottle & SSSSS MRT!
+  if (isNearTier) {
+    const skinMaskNear: any = options.useSkinMaskAttribute
+      ? attribute(SKIN_MASK_ATTR, 'vec4')
+      : vec4(0.0, 0.2, 0.35, 0.3);
+    const lipM: any = clamp(skinMaskNear.x, 0.0, 1.0);
+    const blushM: any = clamp(skinMaskNear.y, 0.0, 1.0);
+    const nearBase: any = uBaseColor.mul(instTint);
+    const blushed: any = mix(nearBase, nearBase.mul(vec3(1.06, 0.90, 0.87)), blushM.mul(uRedness).mul(0.45));
+    const nearAlbedo: any = mix(blushed, uLipColor, lipM.mul(0.75)).mul(vtxTint);
+
+    const nearMat = new MeshPhysicalNodeMaterial({
+      roughness: 0.48,
+      metalness: 0.0,
+      ior: 1.4,
+    });
+    nearMat.colorNode = vec4(nearAlbedo, float(1.0));
+    nearMat.roughnessNode = clamp(uRoughness.sub(lipM.mul(0.14)), 0.22, 0.85);
+    nearMat.specularIntensityNode = float(0.72);
+
+    const uniforms = {
+      uBaseColor,
+      uSubsurfaceColor,
+      uLipColor,
+      uSubsurfaceStrength,
+      uRoughness,
+      uOiliness,
+      uPoreStrength,
+      uPoreScale,
+      uRedness,
+      uFreckles,
+      uAgeWrinkles,
+      uStylized,
+      uKeyLightDir,
+    };
+    return {
+      material: nearMat,
+      uniforms,
+      setParams(patch: Partial<SubstrateSkinParams>) {
+        if (patch.baseColor !== undefined) {
+          uBaseColor.value.set(patch.baseColor);
+          if (patch.lipColor === undefined) {
+            uLipColor.value.copy(uBaseColor.value).lerp(new THREE.Color('#a84b4f'), 0.52);
+          }
+        }
+        if (patch.subsurfaceColor !== undefined) uSubsurfaceColor.value.set(patch.subsurfaceColor);
+        if (patch.lipColor !== undefined) uLipColor.value.set(patch.lipColor);
+        if (patch.subsurfaceStrength !== undefined) uSubsurfaceStrength.value = patch.subsurfaceStrength;
+        if (patch.roughness !== undefined) uRoughness.value = patch.roughness;
+        if (patch.oiliness !== undefined) uOiliness.value = patch.oiliness;
+        if (patch.poreStrength !== undefined) uPoreStrength.value = patch.poreStrength;
+        if (patch.poreScale !== undefined) uPoreScale.value = patch.poreScale;
+        if (patch.redness !== undefined) uRedness.value = patch.redness;
+        if (patch.freckles !== undefined) uFreckles.value = patch.freckles;
+        if (patch.ageWrinkles !== undefined) uAgeWrinkles.value = patch.ageWrinkles;
+        if (patch.stylized !== undefined) uStylized.value = patch.stylized;
+        if (patch.keyLightDir !== undefined) {
+          uKeyLightDir.value.set(patch.keyLightDir[0], patch.keyLightDir[1], patch.keyLightDir[2]).normalize();
+        }
+      },
+      setKeyLightDirection(dir: THREE.Vector3) {
+        if (dir.lengthSq() > 1e-6) uKeyLightDir.value.copy(dir).normalize();
+      },
+      dispose() {
+        nearMat.dispose();
+      },
+    };
+  }
+
   const bounds = options.faceUvBounds ?? HM08_FACE_UV_BOUNDS;
   const invDu = 1.0 / Math.max(1e-4, bounds.uMax - bounds.uMin);
   const invDv = 1.0 / Math.max(1e-4, bounds.vMax - bounds.vMin);
@@ -325,9 +405,6 @@ export function createSubstrateSkinMaterial(
   const skinMask: any = options.useSkinMaskAttribute
     ? attribute(SKIN_MASK_ATTR, 'vec4')
     : vec4(0.0, 0.2, 0.35, 0.3);
-  const vtxTint: any = options.useVertexColor
-    ? attribute('color', 'vec3')
-    : vec3(1.0, 1.0, 1.0);
 
   const realismFactor = float(1.0).sub(uStylized);
 
@@ -588,7 +665,7 @@ export function createSubstrateSkinMaterial(
     Boolean(options.enableSssMrtOutput),
   );
 
-  material.colorNode = vec4(finalAlbedo, sssAlphaTag);
+  material.colorNode = vec4(finalAlbedo.mul(instTint), sssAlphaTag);
   material.roughnessNode = broadRoughness;
   material.metalnessNode = float(0.0);
   material.specularIntensityNode = finalSpecularIntensity;

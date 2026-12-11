@@ -12,6 +12,7 @@ import {
   float,
   fract,
   fwidth,
+  instanceColor,
   length,
   max,
   mix,
@@ -116,6 +117,10 @@ export interface SubstrateClothParams {
   readonly stylized?: number;
   /** Multiply by vertex `color` attribute for drape/crease/seam ambient occlusion (default `false`). */
   readonly useVertexColor?: boolean;
+  /** Shader complexity tier: `'hero'` (default) or `'near'` (LOD 1 skips FBM creases & high-pass detail). */
+  readonly qualityTier?: 'hero' | 'near';
+  /** Multiply base albedo by Three.js `InstancedMesh` per-instance color (default `false`). */
+  readonly enableInstancing?: boolean;
 }
 
 export interface SubstrateClothMaterialHandle {
@@ -321,6 +326,8 @@ export function createSubstrateClothMaterial(
   const uvCoord: any = uv();
   const mapUv: any = uvCoord.mul(uTextureRepeat);
   const vtxTint: any = options.useVertexColor ? attribute('color', 'vec3') : vec3(1.0, 1.0, 1.0);
+  const instTint: any = options.enableInstancing ? instanceColor : vec3(1.0, 1.0, 1.0);
+  const isNearTier = options.qualityTier === 'near';
   const realismFactor: any = float(1.0).sub(uStylized);
 
   const isDenim: any = clamp(float(1.0).sub(abs(uWeaveType.sub(1.0))), 0.0, 1.0);
@@ -384,12 +391,12 @@ export function createSubstrateClothMaterial(
     isMetal,
   );
 
-  // Subtle macro cloth tension ripples (so large panels never look mathematically flat)
+  // Subtle macro cloth tension ripples (skipped on `'near'` LOD 1 tier to save FBM ALU!)
   const creaseUv: any = vec2(uvCoord.x.mul(4.8), uvCoord.y.mul(6.8));
-  const creaseH: any = substrateFbm3(creaseUv);
+  const creaseH: any = isNearTier ? float(0.5) : substrateFbm3(creaseUv);
   const cEps: any = float(0.022);
-  const creaseHX: any = substrateFbm3(creaseUv.add(vec2(cEps, 0.0)));
-  const creaseHY: any = substrateFbm3(creaseUv.add(vec2(0.0, cEps)));
+  const creaseHX: any = isNearTier ? float(0.5) : substrateFbm3(creaseUv.add(vec2(cEps, 0.0)));
+  const creaseHY: any = isNearTier ? float(0.5) : substrateFbm3(creaseUv.add(vec2(0.0, cEps)));
   const creaseAmp: any = mix(
     float(0.015),
     float(0.006),
@@ -414,7 +421,7 @@ export function createSubstrateClothMaterial(
   );
 
   // --- 3. Color-Neutral Two-Tone Warp/Weft Dyeing + Pattern + Wear ---
-  const baseColVec: any = uBaseColor;
+  const baseColVec: any = uBaseColor.mul(instTint);
   const baseLuma: any = dot(baseColVec, vec3(0.2126, 0.7152, 0.0722));
 
   // Auto-derived secondary weft/heather color (ecru slub for denim, gentle heather lift for wool/fleece/knit)
