@@ -222,7 +222,10 @@ export function evaluateBuildingWeathering(
 
   // 1. Masonry & brick-course blending driven by real surface bump height (`slab.height`)
   if (cfg.masonryStyle !== 'none') {
-    const faceId = floor(wNorm.xz.mul(3.5).add(vec2(0.5, 0.5)));
+    // Use an integer scale (4.0) + 0.5 offset so cardinal walls (±1, 0) / (0, ±1) land at
+    // +4.5 / -3.5 (mid-bin, 0.5 away from floor() integer boundaries) instead of sitting on
+    // exact integer boundaries where `normalWorldGeometry` float32 camera-matrix rounding flips `faceId`!
+    const faceId = floor(wNorm.xz.mul(4.0).add(vec2(0.5, 0.5)));
     const rowId = floor(wallUv.y.div(float(cfg.unitH)));
     const rowStagger = fract(rowId.mul(0.5)).mul(2.0).mul(0.5);
     const colId = floor(wallUv.x.div(float(cfg.unitW)).add(rowStagger));
