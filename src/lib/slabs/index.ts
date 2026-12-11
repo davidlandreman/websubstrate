@@ -38,7 +38,9 @@ export {
 
 export {
   createSubstrateClothMaterial,
+  type ClothPatternType,
   type ClothWeaveType,
+  type SubstrateClothFabricMaps,
   type SubstrateClothMaterialHandle,
   type SubstrateClothParams,
 } from './cloth';

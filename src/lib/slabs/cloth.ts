@@ -5,7 +5,6 @@ import {
   abs,
   attribute,
   clamp,
-  cos,
   cross,
   dFdx,
   dFdy,
@@ -21,6 +20,7 @@ import {
   positionView,
   sin,
   smoothstep,
+  texture,
   uniform,
   uv,
   vec2,
@@ -29,7 +29,18 @@ import {
 } from 'three/tsl';
 import { substrateFbm3, substrateValueNoise } from '../core/noise';
 
-export type ClothWeaveType = 'cotton' | 'denim' | 'knit' | 'leather' | 'rubber' | 'metal';
+export type ClothWeaveType =
+  | 'cotton'
+  | 'denim'
+  | 'knit'
+  | 'leather'
+  | 'rubber'
+  | 'metal'
+  | 'wool'
+  | 'fleece'
+  | 'corduroy';
+
+export type ClothPatternType = 'solid' | 'pinstripe' | 'heather';
 
 const WEAVE_TO_FLOAT: Readonly<Record<ClothWeaveType, number>> = {
   cotton: 0,
@@ -38,18 +49,64 @@ const WEAVE_TO_FLOAT: Readonly<Record<ClothWeaveType, number>> = {
   leather: 3,
   rubber: 4,
   metal: 5,
+  wool: 0,
+  fleece: 2,
+  corduroy: 2,
 };
 
+const PATTERN_TO_FLOAT: Readonly<Record<ClothPatternType, number>> = {
+  solid: 0,
+  pinstripe: 1,
+  heather: 2,
+};
+
+export interface SubstrateClothFabricMaps {
+  /** Seamless OpenGL tangent-space normal map (`nor_gl`) from scanned fabric. */
+  readonly normalMap?: THREE.Texture | null;
+  /** Packed linear ORM map (`R = Cavity AO`, `G = Roughness`, `B = Warp/Weft Dye Mask`). */
+  readonly ormMap?: THREE.Texture | null;
+  /** High-pass color-neutral yarn luminance variation centered at `0.5`. */
+  readonly detailMap?: THREE.Texture | null;
+  /** Real-world tiles per meter (for meter-scaled garment UVs, typically `4.0..9.0`). */
+  readonly textureRepeat?: number;
+  /** Normal relief scale in `[0..2.2]` (default `1.0`). */
+  readonly normalStrength?: number;
+  /** Two-tone warp/weft contrast dye blend in `[0..1]`. */
+  readonly weftStrength?: number;
+  /** High-pass yarn tonal contrast in `[0..1]`. */
+  readonly detailStrength?: number;
+}
+
 export interface SubstrateClothParams {
-  /** Base garment fabric color. */
+  /** Primary fabric dye color (dyes warp threads / main yarn body cleanly in linear space). */
   readonly baseColor?: THREE.ColorRepresentation;
-  /** Fabric weave pattern (`'cotton' | 'denim' | 'knit' | 'leather' | 'rubber' | 'metal'`). */
+  /** Optional custom secondary weft / heather contrast dye color (omitted = auto-derived from `baseColor`). */
+  readonly weftColor?: THREE.ColorRepresentation;
+  /** Two-tone warp/weft blend strength in `[0..1]` (default `0.42` denim, `0.22` woven, `0.0` leather). */
+  readonly weftStrength?: number;
+  /** Fabric weave pattern (`'cotton' | 'wool' | 'fleece' | 'denim' | 'knit' | 'corduroy' | 'leather' | 'rubber' | 'metal'`). */
   readonly weaveType?: ClothWeaveType;
-  /** Weave frequency scale in UV space (default `130` for meter-scaled garment UVs). */
+  /** Optional woven pattern overlay (`'solid' | 'pinstripe' | 'heather'`). */
+  readonly patternType?: ClothPatternType;
+  /** Optional scanned PBR normal map (`nor_gl`). */
+  readonly normalMap?: THREE.Texture;
+  /** Optional packed linear ORM+Weft map (`R=AO, G=Roughness, B=WeftMask`). */
+  readonly ormMap?: THREE.Texture;
+  /** Optional high-pass color-neutral yarn detail map (centered at `0.5`). */
+  readonly detailMap?: THREE.Texture;
+  /** Real-world texture repeat in tiles per meter (default `4.5`). */
+  readonly textureRepeat?: number;
+  /** Tangent-space normal relief strength in `[0..2.2]` (default `1.15`). */
+  readonly normalStrength?: number;
+  /** High-pass yarn luminance variation strength in `[0..1.2]` (default `0.38`). */
+  readonly detailStrength?: number;
+  /** Edge/fold wash & wear amount in `[0..1]` (e.g. faded denim stone-wash or burnished leather, default `0.0`). */
+  readonly wearAmount?: number;
+  /** Procedural fallback weave frequency scale in UV space (default `125`). */
   readonly weaveScale?: number;
-  /** Micro-weave normal relief strength in `[0..1]` (default `0.50`). */
+  /** Procedural micro-weave relief strength in `[0..1]` (default `0.52`). */
   readonly weaveStrength?: number;
-  /** Base roughness in `[0.15..0.98]` (default `0.82`). */
+  /** Base roughness target in `[0.15..0.98]` (default `0.82`). */
   readonly roughness?: number;
   /** Microfiber grazing-angle Charlie sheen intensity in `[0..1]` (default `0.45`). */
   readonly sheen?: number;
@@ -65,7 +122,16 @@ export interface SubstrateClothMaterialHandle {
   readonly material: MeshPhysicalNodeMaterial;
   readonly uniforms: {
     readonly uBaseColor: any;
+    readonly uWeftColor: any;
+    readonly uUseCustomWeft: any;
+    readonly uWeftStrength: any;
     readonly uWeaveType: any;
+    readonly uPatternType: any;
+    readonly uUseFabricMaps: any;
+    readonly uTextureRepeat: any;
+    readonly uNormalStrength: any;
+    readonly uDetailStrength: any;
+    readonly uWearAmount: any;
     readonly uWeaveScale: any;
     readonly uWeaveStrength: any;
     readonly uRoughness: any;
@@ -74,30 +140,60 @@ export interface SubstrateClothMaterialHandle {
     readonly uStylized: any;
   };
   setParams(patch: Partial<SubstrateClothParams>): void;
+  /** Hot-swap scanned PBR fabric maps with ZERO shader recompilation! */
+  setFabricMaps(maps: SubstrateClothFabricMaps | null): void;
   dispose(): void;
 }
 
-const perturbClothNormal = Fn(([nView, posV, uvCoord, gradUV]: [any, any, any, any]) => {
-  const dp1: any = dFdx(posV);
-  const dp2: any = dFdy(posV);
-  const duv1: any = dFdx(uvCoord);
-  const duv2: any = dFdy(uvCoord);
-
-  const dp2perp: any = cross(dp2, nView);
-  const dp1perp: any = cross(nView, dp1);
-
-  const T: any = dp2perp.mul(duv1.x).add(dp1perp.mul(duv2.x));
-  const B: any = dp2perp.mul(duv1.y).add(dp1perp.mul(duv2.y));
-
-  const maxLenSq: any = max(dot(T, T), dot(B, B));
-  const invMax: any = float(1.0).div(max(maxLenSq.sqrt(), float(1e-5)));
-  return normalize(nView.sub(T.mul(invMax).mul(gradUV.x)).sub(B.mul(invMax).mul(gradUV.y)));
-});
+function makeFlatTexture(r: number, g: number, b: number, a = 255): THREE.DataTexture {
+  const tex = new THREE.DataTexture(new Uint8Array([r, g, b, a]), 1, 1, THREE.RGBAFormat);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
 
 /**
- * Evaluate multi-scale physical weave height in [0, 1] at UV coordinate `uvP`
- * across cotton/wool plain weave, 3x1 indigo denim twill, V-chevron knit wales,
- * pebbled full-grain leather, stippled vulcanized rubber, and brushed metal.
+ * Analytic per-pixel Cotangent Frame (MikkTSpace-equivalent without a pre-baked tangent attribute!)
+ * Applies both an OpenGL tangent-space normal map (`nTS`) AND an optional scalar height gradient (`gradUV`)
+ * cleanly on deforming `SkinnedMesh` garments!
+ */
+const applyClothCotangentNormal = Fn(
+  ([nView, posV, uvCoord, nTS, gradUV]: [any, any, any, any, any]) => {
+    const dp1: any = dFdx(posV);
+    const dp2: any = dFdy(posV);
+    const duv1: any = dFdx(uvCoord);
+    const duv2: any = dFdy(uvCoord);
+
+    const dp2perp: any = cross(dp2, nView);
+    const dp1perp: any = cross(nView, dp1);
+
+    const T: any = dp2perp.mul(duv1.x).add(dp1perp.mul(duv2.x));
+    const B: any = dp2perp.mul(duv1.y).add(dp1perp.mul(duv2.y));
+
+    const maxLenSq: any = max(dot(T, T), dot(B, B));
+    const validFrame: any = smoothstep(float(1e-10), float(1e-7), maxLenSq);
+    const invMax: any = float(1.0).div(max(maxLenSq.sqrt(), float(1e-5)));
+
+    const tUnit: any = T.mul(invMax);
+    const bUnit: any = B.mul(invMax);
+
+    const nx: any = nTS.x.sub(gradUV.x);
+    const ny: any = nTS.y.sub(gradUV.y);
+    const nz: any = max(nTS.z, float(0.15));
+
+    const perturbed: any = normalize(tUnit.mul(nx).add(bUnit.mul(ny)).add(nView.mul(nz)));
+    const blended: any = mix(nView, perturbed, validFrame);
+    return normalize(blended);
+  },
+);
+
+/**
+ * Procedural fallback multi-scale weave height (used when scanned PBR fabric maps are not bound,
+ * e.g. hardware metal buttons, vulcanized shoe soles, or untextured standalone usage).
  */
 const evalWeaveHeight = Fn(
   ([uvP, scale, isDenim, isKnit, isLeather, isRubber, isMetal]: [
@@ -111,7 +207,6 @@ const evalWeaveHeight = Fn(
   ]) => {
     const p: any = uvP.mul(scale);
 
-    // 1. Cotton / Wool suiting: interlocking warp + weft yarns with organic yarn slub
     const warpWave: any = sin(p.x.mul(6.28318));
     const weftWave: any = sin(p.y.mul(6.28318));
     const checker: any = sin(p.x.mul(3.14159)).mul(sin(p.y.mul(3.14159)));
@@ -127,16 +222,14 @@ const evalWeaveHeight = Fn(
       1.0,
     );
 
-    // 2. Authentic 3x1 Denim Twill: steep diagonal ribs + warp/weft slub fibers
     const twillPhase: any = p.x.mul(1.65).add(p.y.mul(0.85)).mul(6.28318);
     const twillRib: any = sin(twillPhase).mul(0.5).add(0.5);
     const twillRidge: any = twillRib.mul(twillRib);
     const warpSlub: any = substrateValueNoise(vec2(p.x.mul(0.75), p.y.mul(0.06)));
     const denimH: any = clamp(twillRidge.mul(0.72).add(warpSlub.mul(0.28)), 0.0, 1.0);
 
-    // 3. Chunky Knit Jersey: chevron V-loop knit columns (left/right slanted loops!)
     const colFract: any = fract(p.x.mul(0.45));
-    const vSlant: any = abs(colFract.sub(0.5)).mul(2.0); // triangle wave for V-stitch chevron
+    const vSlant: any = abs(colFract.sub(0.5)).mul(2.0);
     const loopPhase: any = p.y.mul(0.95).add(vSlant.mul(0.62)).mul(6.28318);
     const waleRib: any = sin(p.x.mul(0.45).mul(6.28318)).mul(0.5).add(0.5);
     const knitH: any = clamp(
@@ -145,7 +238,6 @@ const evalWeaveHeight = Fn(
       1.0,
     );
 
-    // 4. Full-Grain Tumbled Leather: 2-octave pebbled grain + fine pore creases
     const lp: any = uvP.mul(scale.mul(0.42));
     const lWarp: any = vec2(
       substrateValueNoise(lp.mul(0.35).add(vec2(3.1, 7.4))),
@@ -162,12 +254,10 @@ const evalWeaveHeight = Fn(
       1.0,
     );
 
-    // 5. Vulcanized Rubber (midsole / outsole micro-stipple)
     const rubberH: any = substrateValueNoise(uvP.mul(scale.mul(0.75)))
       .mul(0.65)
       .add(substrateValueNoise(uvP.mul(scale.mul(1.85))).mul(0.35));
 
-    // 6. Brushed Hardware Metal
     const metalH: any = substrateValueNoise(vec2(uvP.x.mul(scale.mul(0.35)), uvP.y.mul(scale.mul(2.4))))
       .mul(0.35)
       .add(0.5);
@@ -183,18 +273,44 @@ const evalWeaveHeight = Fn(
 );
 
 /**
- * UE5 Substrate-inspired Physically-Based Woven Cloth, Leather & Trim BSDF for Three.js WebGPU.
+ * UE5 Substrate-inspired Physically-Based Scanned PBR Fabric & Dye BSDF for Three.js WebGPU.
  *
- * Features anti-aliased multi-scale fabric weaves (plain cotton/wool, 3x1 denim twill,
- * V-chevron knit jersey, pebbled full-grain leather, vulcanized rubber, hardware metal),
- * organic medium-scale micro-creases, Charlie microfiber sheen, specular roughness
- * anti-aliasing, and baked vertex drape/seam AO compatibility (`SkinnedMesh` & GLB safe).
+ * Supports hot-swappable color-neutral scanned PBR tile sets (`normalMap`, `ormMap`, `detailMap`)
+ * with two-tone warp/weft dyeing, optional woven suiting pinstripes/heather, edge & crease wear,
+ * cavity-modulated Charlie microfiber grazing sheen, mip-aware specular AA, and seamless fallback
+ * to procedural multi-scale weaves for trims/hardware.
  */
 export function createSubstrateClothMaterial(
   options: SubstrateClothParams = {},
 ): SubstrateClothMaterialHandle {
+  const defaultNormalTex = makeFlatTexture(128, 128, 255, 255);
+  const defaultOrmTex = makeFlatTexture(255, 209, 0, 255);
+  const defaultDetailTex = makeFlatTexture(128, 128, 128, 255);
+
+  const hasInitialMaps = Boolean(options.normalMap || options.ormMap || options.detailMap);
+  const weaveType = options.weaveType ?? 'cotton';
+
   const uBaseColor = uniform(new THREE.Color(options.baseColor ?? '#34495e'));
-  const uWeaveType = uniform(WEAVE_TO_FLOAT[options.weaveType ?? 'cotton']);
+  const uWeftColor = uniform(
+    new THREE.Color(options.weftColor !== undefined ? options.weftColor : '#d6d2c8'),
+  );
+  const uUseCustomWeft = uniform(options.weftColor !== undefined ? 1.0 : 0.0);
+  const defaultWeftStr =
+    weaveType === 'denim'
+      ? 0.52
+      : weaveType === 'leather' || weaveType === 'rubber' || weaveType === 'metal'
+        ? 0.0
+        : weaveType === 'wool' || weaveType === 'fleece' || weaveType === 'knit' || weaveType === 'corduroy'
+          ? 0.24
+          : 0.14;
+  const uWeftStrength = uniform(options.weftStrength ?? defaultWeftStr);
+  const uWeaveType = uniform(WEAVE_TO_FLOAT[weaveType]);
+  const uPatternType = uniform(PATTERN_TO_FLOAT[options.patternType ?? 'solid']);
+  const uUseFabricMaps = uniform(hasInitialMaps ? 1.0 : 0.0);
+  const uTextureRepeat = uniform(options.textureRepeat ?? 4.5);
+  const uNormalStrength = uniform(options.normalStrength ?? 1.15);
+  const uDetailStrength = uniform(options.detailStrength ?? 0.36);
+  const uWearAmount = uniform(options.wearAmount ?? 0.0);
   const uWeaveScale = uniform(options.weaveScale ?? 125.0);
   const uWeaveStrength = uniform(options.weaveStrength ?? 0.52);
   const uRoughness = uniform(options.roughness ?? 0.82);
@@ -203,6 +319,7 @@ export function createSubstrateClothMaterial(
   const uStylized = uniform(options.stylized ?? 0.0);
 
   const uvCoord: any = uv();
+  const mapUv: any = uvCoord.mul(uTextureRepeat);
   const vtxTint: any = options.useVertexColor ? attribute('color', 'vec3') : vec3(1.0, 1.0, 1.0);
   const realismFactor: any = float(1.0).sub(uStylized);
 
@@ -217,9 +334,26 @@ export function createSubstrateClothMaterial(
     1.0,
   );
 
-  // Screen-space UV footprint for frequency-aware weave anti-aliasing (zero far-field moire!)
+  // --- 1. Scanned CC0 PBR Fabric Texture Sampling (hot-swappable TextureNodes!) ---
+  const normalTexNode: any = texture(options.normalMap ?? defaultNormalTex, mapUv);
+  const ormTexNode: any = texture(options.ormMap ?? defaultOrmTex, mapUv);
+  const detailTexNode: any = texture(options.detailMap ?? defaultDetailTex, mapUv);
+
+  const mapNormRaw: any = normalTexNode.xyz.mul(2.0).sub(1.0);
+  const mapNormScale: any = uNormalStrength.mul(realismFactor).mul(uUseFabricMaps);
+  const mapNTS: any = normalize(
+    vec3(mapNormRaw.x.mul(mapNormScale), mapNormRaw.y.mul(mapNormScale), max(mapNormRaw.z, float(0.15))),
+  );
+
+  const mapAO: any = mix(float(1.0), ormTexNode.r, uUseFabricMaps.mul(realismFactor));
+  const mapRough: any = ormTexNode.g;
+  const mapWeftMask: any = ormTexNode.b.mul(uUseFabricMaps);
+  const mapDetail: any = detailTexNode.r; // high-pass neutral luminance centered at 0.50
+
+  // --- 2. Procedural Fallback Weave + Organic Macro Cloth Micro-Creases ---
   const uvFootprint: any = length(fwidth(uvCoord)).mul(uWeaveScale);
   const weaveAA: any = float(1.0).sub(smoothstep(0.32, 1.45, uvFootprint));
+  const procWeight: any = float(1.0).sub(uUseFabricMaps);
 
   const weaveH: any = evalWeaveHeight(
     uvCoord,
@@ -250,94 +384,159 @@ export function createSubstrateClothMaterial(
     isMetal,
   );
 
-  // Organic medium-scale cloth micro-wrinkle / tension ripple (subtle so sculpted folds stay dominant)
-  const creaseUv: any = vec2(uvCoord.x.mul(5.8), uvCoord.y.mul(8.6));
+  // Subtle macro cloth tension ripples (so large panels never look mathematically flat)
+  const creaseUv: any = vec2(uvCoord.x.mul(4.8), uvCoord.y.mul(6.8));
   const creaseH: any = substrateFbm3(creaseUv);
-  const cEps: any = float(0.018);
+  const cEps: any = float(0.022);
   const creaseHX: any = substrateFbm3(creaseUv.add(vec2(cEps, 0.0)));
   const creaseHY: any = substrateFbm3(creaseUv.add(vec2(0.0, cEps)));
-  const creaseAmp: any = mix(float(0.018), float(0.008), isLeather.add(isRubber).add(isMetal).clamp(0.0, 1.0))
-    .mul(realismFactor);
+  const creaseAmp: any = mix(
+    float(0.015),
+    float(0.006),
+    clamp(isLeather.add(isRubber).add(isMetal), 0.0, 1.0),
+  ).mul(realismFactor);
 
-  // Combine fine anti-aliased weave normal + subtle macro cloth irregularity
-  const weaveAmp: any = uWeaveStrength
+  const procWeaveAmp: any = uWeaveStrength
     .mul(realismFactor)
     .mul(weaveAA)
-    .mul(mix(float(0.14), float(0.20), isKnit.add(isLeather).clamp(0.0, 1.0)));
+    .mul(procWeight)
+    .mul(mix(float(0.14), float(0.20), clamp(isKnit.add(isLeather), 0.0, 1.0)));
 
-  const gradX: any = hX.sub(weaveH).mul(weaveAmp).add(creaseHX.sub(creaseH).mul(creaseAmp));
-  const gradY: any = hY.sub(weaveH).mul(weaveAmp).add(creaseHY.sub(creaseH).mul(creaseAmp));
+  const gradX: any = hX.sub(weaveH).mul(procWeaveAmp).add(creaseHX.sub(creaseH).mul(creaseAmp));
+  const gradY: any = hY.sub(weaveH).mul(procWeaveAmp).add(creaseHY.sub(creaseH).mul(creaseAmp));
 
-  const clothNormal: any = perturbClothNormal(
+  const clothNormal: any = applyClothCotangentNormal(
     normalize(normalView),
     positionView,
     uvCoord,
+    mapNTS,
     vec2(gradX, gradY),
   );
 
-  // Subtle macro dye mottling + weave cavity AO (strictly linear-safe for dark wool/charcoal!)
-  const macroVar: any = substrateFbm3(uvCoord.mul(4.2)).sub(0.5).mul(0.085).mul(realismFactor);
-  const weaveCavity: any = mix(
+  // --- 3. Color-Neutral Two-Tone Warp/Weft Dyeing + Pattern + Wear ---
+  const baseColVec: any = uBaseColor;
+  const baseLuma: any = dot(baseColVec, vec3(0.2126, 0.7152, 0.0722));
+
+  // Auto-derived secondary weft/heather color (ecru slub for denim, gentle heather lift for wool/fleece/knit)
+  const autoDenimWeft: any = mix(baseColVec.mul(1.35), vec3(0.74, 0.72, 0.68), float(0.68));
+  const autoHeatherWeft: any = mix(baseColVec.mul(1.18).add(vec3(0.018)), vec3(baseLuma.add(0.06)), float(0.28));
+  const autoWeftCol: any = mix(autoHeatherWeft, autoDenimWeft, isDenim);
+  const effectiveWeftCol: any = mix(autoWeftCol, uWeftColor, uUseCustomWeft);
+
+  // Blend primary warp dye & secondary weft dye using scanned ORM.B mask!
+  const isHeatherPat: any = clamp(float(1.0).sub(abs(uPatternType.sub(2.0))), 0.0, 1.0);
+  const effWeftWeight: any = clamp(
+    uWeftStrength.add(isHeatherPat.mul(0.24)).mul(mapWeftMask).mul(realismFactor),
+    0.0,
+    0.85,
+  );
+  let dyedAlbedo: any = mix(baseColVec, effectiveWeftCol, effWeftWeight);
+
+  // Optional tailored woven pinstripe overlay (`patternType === 'pinstripe'`)
+  const isPinstripe: any = clamp(float(1.0).sub(abs(uPatternType.sub(1.0))), 0.0, 1.0);
+  const stripePhase: any = fract(uvCoord.x.mul(52.0));
+  const stripeMask: any = smoothstep(0.08, 0.03, abs(stripePhase.sub(0.5)))
+    .mul(float(0.65).add(mapDetail.mul(0.55)))
+    .mul(isPinstripe)
+    .mul(realismFactor);
+  const stripeCol: any = mix(baseColVec.mul(1.65).add(vec3(0.14)), vec3(0.84, 0.84, 0.82), float(0.35));
+  dyedAlbedo = mix(dyedAlbedo, stripeCol, clamp(stripeMask.mul(0.55), 0.0, 0.65));
+
+  // Color-neutral high-pass yarn luminance variation + subtle macro dye mottling
+  const macroVar: any = substrateFbm3(uvCoord.mul(3.6)).sub(0.5).mul(0.065).mul(realismFactor);
+  const scannedDetailMul: any = float(1.0).add(
+    mapDetail.sub(0.5).mul(uDetailStrength.mul(1.35)).mul(realismFactor),
+  );
+  const procCavity: any = mix(
     float(1.0),
     float(0.88).add(weaveH.mul(0.20)),
     uWeaveStrength.mul(realismFactor).mul(mix(float(0.45), float(1.0), weaveAA)),
   );
+  const cavityMul: any = mix(procCavity, mapAO.mul(scannedDetailMul), uUseFabricMaps);
 
-  const baseColVec: any = uBaseColor;
-
-  // Authentic denim weft slub speckle (pale ecru weft peeking through indigo 3x1 twill)
+  // Procedural denim/knit accents only when maps are not bound
   const weftSpeckle: any = smoothstep(0.62, 0.94, weaveH).mul(
     float(0.55).add(substrateValueNoise(uvCoord.mul(uWeaveScale.mul(0.28))).mul(0.45)),
   );
-  const denimWeftLift: any = mix(
+  const procDenimLift: any = mix(
     vec3(0.0),
     baseColVec.mul(0.24).add(vec3(0.016, 0.018, 0.022)).mul(weftSpeckle),
-    isDenim.mul(realismFactor),
+    isDenim.mul(realismFactor).mul(procWeight),
   );
 
-  // Subtle knit fuzz lift on raised yarn tops
-  const knitTipLift: any = mix(
-    vec3(0.0),
-    baseColVec.mul(0.12).mul(smoothstep(0.58, 0.92, weaveH)),
-    isKnit.mul(realismFactor),
+  // Organic edge / thigh / fold wear & stone-wash fading (`uWearAmount`)
+  const vtxLuma: any = dot(vtxTint, vec3(0.333, 0.333, 0.334));
+  const exposedCrest: any = smoothstep(0.84, 1.02, vtxLuma);
+  const wearNoise: any = substrateFbm3(uvCoord.mul(3.2).add(vec2(1.7, 4.3)));
+  const wearMask: any = clamp(
+    uWearAmount
+      .mul(exposedCrest.mul(0.68).add(0.32))
+      .mul(float(0.55).add(wearNoise.mul(0.65)))
+      .mul(mix(float(1.0), mapAO, uUseFabricMaps))
+      .mul(realismFactor),
+    0.0,
+    0.75,
   );
+  const fadedTone: any = mix(
+    dyedAlbedo.mul(1.22).add(vec3(0.06, 0.065, 0.07)),
+    mix(dyedAlbedo, vec3(0.76, 0.77, 0.80), float(0.45)),
+    isDenim,
+  );
+  dyedAlbedo = mix(dyedAlbedo, fadedTone, wearMask.mul(mix(float(0.45), float(0.72), isDenim)));
 
-  const finalAlbedo: any = baseColVec
-    .mul(clamp(weaveCavity.add(macroVar), 0.72, 1.18))
-    .add(denimWeftLift)
-    .add(knitTipLift)
+  const finalAlbedo: any = dyedAlbedo
+    .mul(clamp(cavityMul.add(macroVar), 0.62, 1.24))
+    .add(procDenimLift)
     .mul(vtxTint);
 
-  // Specular Anti-Aliasing: slightly increase roughness as micro-weave filters out at distance
-  const aaRoughBoost: any = float(1.0).sub(weaveAA).mul(0.045).mul(isLeather.add(isMetal).clamp(0.0, 1.0));
+  // --- 4. Physically-Calibrated Roughness + Mip-Aware Specular Anti-Aliasing ---
+  const mapFootprint: any = length(fwidth(mapUv));
+  const mapAaRoughBoost: any = smoothstep(0.015, 0.16, mapFootprint)
+    .mul(0.055)
+    .mul(clamp(isLeather.add(isMetal).add(float(0.35)), 0.0, 1.0));
+  const procAaRoughBoost: any = float(1.0)
+    .sub(weaveAA)
+    .mul(0.045)
+    .mul(clamp(isLeather.add(isMetal), 0.0, 1.0));
+
   let roughBase: any = uRoughness;
-  roughBase = mix(roughBase, clamp(uRoughness.mul(0.58), 0.24, 0.52), isLeather);
+  roughBase = mix(roughBase, clamp(uRoughness.mul(0.62), 0.24, 0.55), isLeather);
   roughBase = mix(roughBase, clamp(uRoughness, 0.68, 0.92), isRubber);
   roughBase = mix(roughBase, float(0.28), isMetal);
 
+  // Combine scanned roughness micro-variation centered around user target `roughBase`
+  const scannedRoughDelta: any = mapRough.sub(0.75).mul(mix(float(0.36), float(0.55), isLeather));
+  const procRoughDelta: any = weaveH.sub(0.5).mul(mix(float(0.09), float(0.14), isLeather));
+  const roughDelta: any = mix(procRoughDelta, scannedRoughDelta, uUseFabricMaps);
+  // Leather wear slightly burnishes (lowers roughness); fabric wear slightly fuzzes (raises roughness)
+  const wearRoughShift: any = wearMask.mul(mix(float(0.05), float(-0.08), isLeather));
+
   const finalRoughness: any = clamp(
     roughBase
-      .add(weaveH.sub(0.5).mul(mix(float(0.09), float(0.14), isLeather)).mul(realismFactor))
-      .add(creaseH.sub(0.5).mul(0.04).mul(realismFactor))
-      .add(aaRoughBoost),
+      .add(roughDelta.mul(realismFactor))
+      .add(creaseH.sub(0.5).mul(0.035).mul(realismFactor))
+      .add(wearRoughShift)
+      .add(mix(procAaRoughBoost, mapAaRoughBoost, uUseFabricMaps)),
     0.16,
     0.97,
   );
 
   const finalMetalness: any = mix(float(0.0), float(0.86), isMetal);
 
-  // Charlie grazing microfiber sheen (plush on knit/cotton/wool, subtle on denim, off on leather/rubber/metal)
+  // --- 5. Cavity-Modulated Charlie Microfiber Grazing Sheen ---
+  // Raised yarn crests glow with soft microfiber rim scatter; recessed weave cavities stay deep!
   const fabricSheenScale: any = isFabric.mul(mix(float(1.0), float(1.18), isKnit));
+  const crestSheenMod: any = mix(float(1.0), smoothstep(0.45, 0.96, mapAO), uUseFabricMaps);
   const finalSheen: any = clamp(
     uSheen
       .mul(fabricSheenScale)
+      .mul(crestSheenMod)
       .mul(mix(float(1.0), float(0.45), uStylized)),
     0.0,
     1.0,
   );
-  // Sheen tint is a brightened, slightly desaturated version of fabric color (microfiber forward scatter)
-  const luma: any = dot(baseColVec, vec3(0.2126, 0.7152, 0.0722));
-  const sheenTint: any = mix(baseColVec, vec3(luma), float(0.32)).mul(0.65).add(vec3(0.28));
+  const sheenLuma: any = dot(dyedAlbedo, vec3(0.2126, 0.7152, 0.0722));
+  const sheenTint: any = mix(dyedAlbedo, vec3(sheenLuma), float(0.32)).mul(0.65).add(vec3(0.28));
 
   const material = new MeshPhysicalNodeMaterial({
     roughness: 0.82,
@@ -354,7 +553,16 @@ export function createSubstrateClothMaterial(
 
   const uniforms = {
     uBaseColor,
+    uWeftColor,
+    uUseCustomWeft,
+    uWeftStrength,
     uWeaveType,
+    uPatternType,
+    uUseFabricMaps,
+    uTextureRepeat,
+    uNormalStrength,
+    uDetailStrength,
+    uWearAmount,
     uWeaveScale,
     uWeaveStrength,
     uRoughness,
@@ -368,7 +576,17 @@ export function createSubstrateClothMaterial(
     uniforms,
     setParams(patch: Partial<SubstrateClothParams>) {
       if (patch.baseColor !== undefined) uBaseColor.value.set(patch.baseColor);
+      if (patch.weftColor !== undefined) {
+        uWeftColor.value.set(patch.weftColor);
+        uUseCustomWeft.value = 1.0;
+      }
+      if (patch.weftStrength !== undefined) uWeftStrength.value = patch.weftStrength;
       if (patch.weaveType !== undefined) uWeaveType.value = WEAVE_TO_FLOAT[patch.weaveType];
+      if (patch.patternType !== undefined) uPatternType.value = PATTERN_TO_FLOAT[patch.patternType];
+      if (patch.textureRepeat !== undefined) uTextureRepeat.value = patch.textureRepeat;
+      if (patch.normalStrength !== undefined) uNormalStrength.value = patch.normalStrength;
+      if (patch.detailStrength !== undefined) uDetailStrength.value = patch.detailStrength;
+      if (patch.wearAmount !== undefined) uWearAmount.value = patch.wearAmount;
       if (patch.weaveScale !== undefined) uWeaveScale.value = patch.weaveScale;
       if (patch.weaveStrength !== undefined) uWeaveStrength.value = patch.weaveStrength;
       if (patch.roughness !== undefined) uRoughness.value = patch.roughness;
@@ -376,7 +594,21 @@ export function createSubstrateClothMaterial(
       if (patch.sheenRoughness !== undefined) uSheenRoughness.value = patch.sheenRoughness;
       if (patch.stylized !== undefined) uStylized.value = patch.stylized;
     },
+    setFabricMaps(maps: SubstrateClothFabricMaps | null) {
+      normalTexNode.value = maps?.normalMap ?? defaultNormalTex;
+      ormTexNode.value = maps?.ormMap ?? defaultOrmTex;
+      detailTexNode.value = maps?.detailMap ?? defaultDetailTex;
+      const active = Boolean(maps && (maps.normalMap || maps.ormMap || maps.detailMap));
+      uUseFabricMaps.value = active ? 1.0 : 0.0;
+      if (maps?.textureRepeat !== undefined) uTextureRepeat.value = maps.textureRepeat;
+      if (maps?.normalStrength !== undefined) uNormalStrength.value = maps.normalStrength;
+      if (maps?.weftStrength !== undefined) uWeftStrength.value = maps.weftStrength;
+      if (maps?.detailStrength !== undefined) uDetailStrength.value = maps.detailStrength;
+    },
     dispose() {
+      defaultNormalTex.dispose();
+      defaultOrmTex.dispose();
+      defaultDetailTex.dispose();
       material.dispose();
     },
   };
